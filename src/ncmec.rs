@@ -330,9 +330,15 @@ fn url(reporter: &Reporter, rec: &Value) -> String {
 fn found_by(rec: &Value) -> String {
     let mut out = Vec::new();
     for d in detections(rec) {
-        let mut s = format!("Found by {}", d["by"].as_str().unwrap_or("a scan"));
         if d["via"] == "report" {
-            s.push_str(", an abuse report to our host naming the file");
+            let who = d["by"]
+                .as_str()
+                .unwrap_or("")
+                .trim_end_matches(" abuse report");
+            let mut s = match who {
+                "" => "Named in an abuse report to our host".to_string(),
+                w => format!("Named in an abuse report to our host ({w})"),
+            };
             if let Some(at) = d["at"].as_u64() {
                 let _ = write!(s, ", acted on at {}", iso(at));
             }
@@ -340,6 +346,7 @@ fn found_by(rec: &Value) -> String {
             out.push(s);
             continue;
         }
+        let mut s = format!("Found by {}", d["by"].as_str().unwrap_or("a scan"));
         if let Some(c) = d["classification"].as_str() {
             let _ = write!(s, ": classified \"{c}\"");
             if let Some(m) = d["match_type"].as_str() {
