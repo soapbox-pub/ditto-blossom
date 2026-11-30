@@ -19,6 +19,7 @@ mod log;
 mod mime;
 mod mirror;
 mod moderate;
+mod ncmec;
 mod pdq;
 mod peers;
 mod restore;
@@ -48,6 +49,7 @@ usage:
   ditto-blossom ban [-c CONFIG] [--reason TEXT] [--preserve DIR] [--pubkey HEX]... [SHA256]...
   ditto-blossom unban [-c CONFIG] [--pubkey HEX]... [SHA256]...
   ditto-blossom bans [-c CONFIG]
+  ditto-blossom report [-c CONFIG] [--all] [--dry-run] [SHA256]...
   ditto-blossom restore [-c CONFIG] [--owner HEX]... [--except SHA256]... [--verify] DIR
   ditto-blossom scan [-c CONFIG] [--from SEQ] [--limit N] [--dry-run]
   ditto-blossom scan [-c CONFIG | --model ENCODER --head HEAD] [--threshold T] [--ffmpeg PATH] [--jobs N] [--refused] PATH...
@@ -79,6 +81,9 @@ prints are hashes `ban` takes.
 train fits the scan head to LABELS, {\"<sha256>\": \"explicit\" | \"clean\"},
 finding the blobs under each --blobs DIR (the data's blobs/ if none), and
 chooses the threshold that catches --catch of the explicit, unseen.
+report files a CyberTipline report with NCMEC of each blob named, or with
+--all of each banned as CSAM not yet reported, from the evidence kept, and
+notes NCMEC's report id on its record; --dry-run prints what it would send.
 pdq prints each image's PDQ hash (base64) and quality, as scan sends them.";
 
 /// How often reads are folded into the access table.
@@ -96,7 +101,7 @@ fn run() -> Result<()> {
     let command = match args.peek().map(String::as_str) {
         Some(
             "serve" | "import" | "remove" | "ban" | "unban" | "bans" | "scan" | "train" | "pdq"
-            | "restore",
+            | "restore" | "report",
         ) => args.next().expect("peeked"),
         Some("--version" | "-V") => {
             println!("ditto-blossom {}", env!("CARGO_PKG_VERSION"));
@@ -113,7 +118,8 @@ fn run() -> Result<()> {
     let mut hashes = Vec::new();
     let (mut pubkeys, mut reason, mut preserve) = (Vec::new(), String::new(), None);
     let (mut from, mut limit, mut dry_run) = (0u64, None, false);
-    let names_blobs = matches!(command.as_str(), "remove" | "ban" | "unban");
+    let names_blobs = matches!(command.as_str(), "remove" | "ban" | "unban" | "report");
+    let mut report_all = false;
     let targeted = matches!(command.as_str(), "ban" | "unban");
     // scan and train
     let scanning = command == "scan" || command == "train";
@@ -164,7 +170,8 @@ fn run() -> Result<()> {
             "--limit" if command == "scan" => {
                 limit = Some(value()?.parse().context("--limit takes a number")?)
             }
-            "--dry-run" if command == "scan" => dry_run = true,
+            "--dry-run" if command == "scan" || command == "report" => dry_run = true,
+            "--all" if command == "report" => report_all = true,
             "--verify" if command == "restore" => verify = true,
             "--owner" | "--except" if command == "restore" => {
                 let v = value()?;
@@ -269,6 +276,12 @@ fn run() -> Result<()> {
         "ban" => moderate::ban(&config, &targets, &reason, preserve.as_deref()),
         "unban" => moderate::unban(&config, &targets),
         "bans" => moderate::list(&config),
+        "report" => {
+            if hashes.is_empty() && !report_all {
+                bail!("report needs a SHA256 or --all\n\n{USAGE}");
+            }
+            ncmec::run(&config, &hashes, report_all, dry_run)
+        }
         "restore" => restore::run(
             &config,
             &dir.context("restore needs the directory the copies are in")?,

@@ -51,6 +51,39 @@ pub struct Config {
     pub protected: HashSet<[u8; 32]>,
     #[serde(default)]
     pub moderation: Moderation,
+    #[serde(default)]
+    pub ncmec: Ncmec,
+}
+
+/// Reporting to NCMEC's CyberTipline by its API (see `ncmec`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ncmec {
+    /// A file holding `username:password` for the CyberTipline, readable
+    /// by the server alone. Unset: no reporting.
+    #[serde(default)]
+    pub credentials_file: Option<PathBuf>,
+    /// The API's base URL: production unless set (the test environment is
+    /// `https://exttest.cybertip.org/ispws`).
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Who reports: a person at the provider, with an email NCMEC requires.
+    #[serde(default)]
+    pub first_name: Option<String>,
+    #[serde(default)]
+    pub last_name: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub phone: Option<String>,
+    /// The service the reports are about, as NCMEC shows it. `public_url`'s
+    /// host if unset.
+    #[serde(default)]
+    pub platform: Option<String>,
+    /// Said in every report about the provider: who it is, how to serve
+    /// legal process, how long what it keeps is kept.
+    #[serde(default)]
+    pub company_template: Option<String>,
 }
 
 /// Bans and unbans shared with other servers (see `peers`): each serves
