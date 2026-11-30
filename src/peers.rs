@@ -241,10 +241,9 @@ pub(crate) async fn pull(
         }
         let peer = peer.clone();
         let protected = app.config.protected();
-        let evidence = app.config.evidence();
         let followed = tokio::task::spawn_blocking(move || {
             crate::moderate::follow(
-                app.store, app.files, &page, &peer.url, &peer.skip, &protected, &evidence,
+                app.store, app.files, &page, &peer.url, &peer.skip, &protected,
             )
         })
         .await??;

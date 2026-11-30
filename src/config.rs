@@ -56,13 +56,25 @@ pub struct Config {
 }
 
 /// Reporting to NCMEC's CyberTipline by its API (see `ncmec`).
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ncmec {
-    /// A file holding `username:password` for the CyberTipline, readable
-    /// by the server alone. Unset: no reporting.
+    /// The CyberTipline login NCMEC gave. Unset: no reporting.
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Or a file holding `username:password` instead.
     #[serde(default)]
     pub credentials_file: Option<PathBuf>,
+    /// Report each blob held as CSAM that this server found (a Shield
+    /// match, or the dashboard's Child abuse…) without being asked.
+    #[serde(default)]
+    pub auto: bool,
+    /// Report Shield's "harmful-abusive-material" matches too, not only
+    /// its "csam" ones, when reporting by itself.
+    #[serde(default = "yes")]
+    pub report_harmful: bool,
     /// The API's base URL: production unless set (the test environment is
     /// `https://exttest.cybertip.org/ispws`).
     #[serde(default)]
@@ -84,6 +96,44 @@ pub struct Ncmec {
     /// legal process, how long what it keeps is kept.
     #[serde(default)]
     pub company_template: Option<String>,
+}
+
+impl Default for Ncmec {
+    fn default() -> Ncmec {
+        Ncmec {
+            username: None,
+            password: None,
+            credentials_file: None,
+            auto: false,
+            report_harmful: true,
+            url: None,
+            first_name: None,
+            last_name: None,
+            email: None,
+            phone: None,
+            platform: None,
+            company_template: None,
+        }
+    }
+}
+
+/// `username:password`, from the config or else the file it names. `None`
+/// if neither is set.
+pub fn credentials(
+    username: &Option<String>,
+    password: &Option<String>,
+    file: &Option<PathBuf>,
+) -> Result<Option<String>> {
+    match (username, password, file) {
+        (Some(u), Some(p), _) => Ok(Some(format!("{u}:{p}"))),
+        (Some(_), None, _) | (None, Some(_), _) => bail!("give both username and password"),
+        (None, None, Some(f)) => {
+            Ok(Some(std::fs::read_to_string(f).with_context(|| {
+                format!("Could not read {}", f.display())
+            })?))
+        }
+        (None, None, None) => Ok(None),
+    }
 }
 
 /// Bans and unbans shared with other servers (see `peers`): each serves
@@ -292,8 +342,12 @@ pub struct Scan {
     pub enabled: bool,
     #[serde(default = "default_shield_url")]
     pub shield_url: String,
-    /// A file holding `username:password` for Shield, readable by the
-    /// server and no one else.
+    /// The Shield login, from its account page.
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Or a file holding `username:password` instead.
     #[serde(default)]
     pub credentials_file: Option<PathBuf>,
     /// No longer used: matches are kept in `admin.preserve`, with the
@@ -347,7 +401,7 @@ pub struct Scan {
 impl Scan {
     /// Whether new images are matched against known CSAM with Shield.
     pub fn shield(&self) -> bool {
-        self.enabled && self.credentials_file.is_some()
+        self.enabled && (self.credentials_file.is_some() || self.username.is_some())
     }
 
     /// Whether explicit media is refused, by `model` (and `head`).
@@ -371,6 +425,8 @@ impl Default for Scan {
         Scan {
             enabled: false,
             shield_url: default_shield_url(),
+            username: None,
+            password: None,
             credentials_file: None,
             evidence: None,
             alert_command: Vec::new(),
@@ -456,7 +512,7 @@ impl Config {
         config.domain()?;
         let scan = &config.scan;
         if scan.enabled && !scan.shield() && !scan.refuses() {
-            bail!("scan needs credentials_file, for Shield, or model, or both");
+            bail!("scan needs username and password, for Shield, or model, or both");
         }
         if config
             .scan

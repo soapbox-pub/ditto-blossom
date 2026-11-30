@@ -38,6 +38,8 @@ pub struct App {
     pub admin: crate::admin::Sessions,
     /// Servers moderation is shared with.
     pub peers: crate::peers::Peers,
+    /// Wakes the NCMEC worker to file what's just been queued.
+    pub report_now: tokio::sync::Notify,
 }
 
 impl App {
@@ -128,6 +130,7 @@ impl App {
             shield,
             admin: Default::default(),
             peers,
+            report_now: tokio::sync::Notify::new(),
         }));
         crate::scan::Scanner::start_background(app);
         Ok(app)

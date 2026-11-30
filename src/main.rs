@@ -2,6 +2,7 @@
 
 mod access;
 mod admin;
+mod alert;
 mod app;
 mod auth;
 mod blobs;
@@ -46,10 +47,11 @@ usage:
   ditto-blossom [serve] [-c CONFIG]
   ditto-blossom import [-c CONFIG] --sqlite DB --blobs DIR [--copy] [--verify]
   ditto-blossom remove [-c CONFIG] SHA256...
-  ditto-blossom ban [-c CONFIG] [--reason TEXT] [--preserve DIR] [--pubkey HEX]... [SHA256]...
+  ditto-blossom ban [-c CONFIG] [--reason TEXT] [--hold] [--pubkey HEX]... [SHA256]...
   ditto-blossom unban [-c CONFIG] [--pubkey HEX]... [SHA256]...
   ditto-blossom bans [-c CONFIG]
   ditto-blossom report [-c CONFIG] [--all] [--dry-run] [SHA256]...
+  ditto-blossom migrate-evidence [-c CONFIG] [DIR]
   ditto-blossom restore [-c CONFIG] [--owner HEX]... [--except SHA256]... [--verify] DIR
   ditto-blossom scan [-c CONFIG] [--from SEQ] [--limit N] [--dry-run]
   ditto-blossom scan [-c CONFIG | --model ENCODER --head HEAD] [--threshold T] [--ffmpeg PATH] [--jobs N] [--refused] PATH...
@@ -63,15 +65,17 @@ directory. Files are hard-linked into place unless --copy; --verify hashes
 every file, not only the small ones.
 remove takes blobs out entirely, whoever owns them.
 ban does that and keeps them out: banned blobs aren't stored again, by
-anyone, and banned pubkeys can't upload or mirror. A pubkey's ban takes out
-and bans every blob it owns; --preserve copies each blob it removes to DIR
-first. unban lifts bans; bans lists them.
-restore puts back what a ban took out by mistake, from the copies --preserve
-(or a scan match) kept in DIR: each is unbanned, linked back into place and
+anyone, and banned pubkeys can't upload or mirror. A pubkey's ban suspends
+the blobs only it owns: hidden, and back when it's lifted. --hold keeps the
+blobs named where they are as evidence of CSAM instead of removing them.
+unban lifts bans; bans lists them.
+migrate-evidence brings an evidence folder from before evidence was held in
+place (admin.preserve, or DIR) into the store and the database.
+restore puts back what a ban took out by mistake, from copies kept in DIR: each is unbanned, linked back into place and
 given back to the owners its <sha256>.json names, or --owner. --except names
 blobs to leave banned and preserved.
 scan, given no files, asks Arachnid Shield about every image already here,
-and deals with each match as an upload's: preserved, banned with its
+and deals with each match as an upload's: held, banned with its
 uploaders, recorded and alerted. --from carries on from the seq a stopped
 scan gave; --limit stops after N blobs; --dry-run only lists matches.
 scan, given files and directories, scores them for explicit media as
@@ -101,7 +105,7 @@ fn run() -> Result<()> {
     let command = match args.peek().map(String::as_str) {
         Some(
             "serve" | "import" | "remove" | "ban" | "unban" | "bans" | "scan" | "train" | "pdq"
-            | "restore" | "report",
+            | "restore" | "report" | "migrate-evidence",
         ) => args.next().expect("peeked"),
         Some("--version" | "-V") => {
             println!("ditto-blossom {}", env!("CARGO_PKG_VERSION"));
@@ -116,7 +120,7 @@ fn run() -> Result<()> {
     let mut config_path = PathBuf::from("ditto-blossom.toml");
     let (mut sqlite, mut dir, mut copy, mut verify) = (None, None, false, false);
     let mut hashes = Vec::new();
-    let (mut pubkeys, mut reason, mut preserve) = (Vec::new(), String::new(), None);
+    let (mut pubkeys, mut reason, mut hold) = (Vec::new(), String::new(), false);
     let (mut from, mut limit, mut dry_run) = (0u64, None, false);
     let names_blobs = matches!(command.as_str(), "remove" | "ban" | "unban" | "report");
     let mut report_all = false;
@@ -163,7 +167,7 @@ fn run() -> Result<()> {
             "--copy" if command == "import" => copy = true,
             "--verify" if command == "import" => verify = true,
             "--reason" if command == "ban" => reason = value()?,
-            "--preserve" if command == "ban" => preserve = Some(PathBuf::from(value()?)),
+            "--hold" if command == "ban" => hold = true,
             "--from" if command == "scan" => {
                 from = value()?.parse().context("--from takes a blob's seq")?
             }
@@ -188,7 +192,9 @@ fn run() -> Result<()> {
                     ),
                 }
             }
-            path if command == "restore" && !path.starts_with('-') => {
+            path if (command == "restore" || command == "migrate-evidence")
+                && !path.starts_with('-') =>
+            {
                 dir = Some(PathBuf::from(path))
             }
             "--pubkey" if targeted => {
@@ -273,7 +279,27 @@ fn run() -> Result<()> {
     let config = Config::load(&config_path)?;
     match command.as_str() {
         "remove" => import::remove(&config, &hashes),
-        "ban" => moderate::ban(&config, &targets, &reason, preserve.as_deref()),
+        "ban" => moderate::ban(&config, &targets, &reason, hold),
+        "migrate-evidence" => {
+            let store = store::Store::open(&config.data)?;
+            let files = blobs::Files::open(&config.data, 1, false)?;
+            let dirs = dir
+                .into_iter()
+                .chain([config.evidence()])
+                .chain(config.scan.evidence.clone());
+            for dir in dirs {
+                if !dir.exists() {
+                    continue;
+                }
+                let (records, held) = moderate::migrate(&store, &files, &dir)?;
+                crate::info!("evidence_migrated", "dir": dir.display().to_string(), "records": records, "held": held);
+                println!(
+                    "{}: {records} records, {held} blobs now held in place",
+                    dir.display()
+                );
+            }
+            Ok(())
+        }
         "unban" => moderate::unban(&config, &targets),
         "bans" => moderate::list(&config),
         "report" => {
@@ -345,6 +371,7 @@ fn serve(config: Config) -> Result<()> {
         }
         tokio::spawn(flush_access(app, shutdown.clone()));
         tokio::spawn(expire_evidence(app, shutdown.clone()));
+        tokio::spawn(ncmec::worker(app, shutdown.clone()));
         tokio::spawn(stop_on_signal(shutdown.clone()));
         tokio::spawn(peers::follow(app, shutdown.clone()));
         tokio::spawn(scan::known::retry_unscanned(
@@ -390,9 +417,10 @@ async fn expire_evidence(app: &'static app::App, shutdown: CancellationToken) {
             _ = every.tick() => {}
             _ = shutdown.cancelled() => return,
         }
-        let dir = app.config.evidence();
-        let result =
-            tokio::task::spawn_blocking(move || moderate::expire(&dir, upload::now())).await;
+        let result = tokio::task::spawn_blocking(move || {
+            moderate::expire(app.store, app.files, upload::now())
+        })
+        .await;
         if let Ok(Err(e)) = result {
             crate::warn!("evidence_expire_failed", "error": format!("{e:#}"));
         }

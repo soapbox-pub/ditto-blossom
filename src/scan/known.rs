@@ -1,19 +1,20 @@
 //! Keeping known CSAM out, with Arachnid Shield.
 //!
 //! Each new image is hashed with PDQ here, and only the hash goes to
-//! Shield. A match isn't stored: it's banned as the dashboard bans CSAM,
-//! preserved in the evidence folder (`admin.preserve`) with a record of who
-//! sent it, from where and what Shield said, and its uploader (unless
-//! protected) banned, whose other blobs are suspended: hidden, and kept, so
-//! lifting the ban undoes it. The dashboard's Evidence lists it until its
-//! NCMEC report is noted. Then `scan.alert_command` is run, to tell someone.
+//! Shield. A match is banned as the dashboard bans CSAM: held where it is
+//! as evidence (or, refused on upload, stored held), never served, its
+//! record in the database with who sent it, from where and what Shield
+//! said, and its uploader (unless protected) banned, whose other blobs are
+//! suspended: hidden, and kept, so lifting the ban undoes it. With
+//! `ncmec.auto`, its report to NCMEC is queued. Then `scan.alert_command`
+//! is run, to tell someone.
 //!
 //! If Shield can't be asked, the blob is kept and queued, and asked about
 //! again every `scan.retry_every` seconds: an outage doesn't stop uploads.
 //! `ditto-blossom scan` asks about blobs already here.
 
 use std::io::{BufReader, Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -32,13 +33,14 @@ use crate::writer::{BanJob, Ingested, IngestedBody};
 
 /// Images decoded at once: each may take a few hundred megabytes.
 const DECODING: usize = 4;
-/// How long an alert command may run.
-const ALERT_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub struct Scanner {
     pub shield: Shield,
-    evidence: PathBuf,
     alert: Vec<String>,
+    /// Queue a report to NCMEC of each match (`ncmec.auto`), and of its
+    /// "harmful-abusive-material" ones too (`ncmec.report_harmful`).
+    auto_report: bool,
+    report_harmful: bool,
     /// Keys a match never bans (see `Config::protected`).
     protected: crate::moderate::Protected,
     decoding: Semaphore,
@@ -90,13 +92,6 @@ impl Source {
             }
         }
     }
-
-    fn copy_to(&self, dir: &Path, hash: &Hash) -> Result<()> {
-        match self {
-            Source::Bytes(b) => crate::moderate::keep(dir, hash, &mut &b[..]),
-            Source::File(p) => crate::moderate::keep(dir, hash, &mut std::fs::File::open(p)?),
-        }
-    }
 }
 
 fn read_up_to(f: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -129,23 +124,28 @@ pub struct Match<'a> {
 /// How a match's ban is carried out: through the server's writer, or
 /// straight to the store from the `scan` command.
 pub enum Banner<'a> {
-    Writer(&'a crate::writer::Writer),
+    Writer(&'a crate::writer::Writer, &'a Store),
     Direct(&'a Store, &'a Files),
 }
 
 impl Banner<'_> {
+    fn store(&self) -> &Store {
+        match self {
+            Banner::Writer(_, s) | Banner::Direct(s, _) => s,
+        }
+    }
+
     async fn ban(&self, job: BanJob) -> Result<crate::writer::BanDone> {
         match self {
-            Banner::Writer(w) => w.ban(job).await,
+            Banner::Writer(w, _) => w.ban(job).await,
             Banner::Direct(store, files) => {
                 let mut txn = store.write_txn()?;
                 let done = crate::moderate::ban_txn(
                     store,
-                    files,
                     &mut txn,
                     &job.targets,
                     &job.reason,
-                    job.preserve.as_deref(),
+                    job.hold,
                     now(),
                     &job.protected,
                 )?;
@@ -156,6 +156,7 @@ impl Banner<'_> {
                     crate::info!("removed", "blob": rec.hash.hex(), "size": rec.size);
                     removed.push(rec.hash);
                 }
+                removed.extend(done.held.iter().map(|r| r.hash));
                 Ok((removed, done.suspended.iter().map(|r| r.hash).collect()))
             }
         }
@@ -168,21 +169,14 @@ impl Scanner {
         if !scan.shield() {
             return Ok(None);
         }
-        let creds_path = scan
-            .credentials_file
-            .as_ref()
-            .context("scan needs credentials_file")?;
-        let creds = std::fs::read_to_string(creds_path)
-            .with_context(|| format!("Could not read {}", creds_path.display()))?;
-        if let Some(old) = &scan.evidence {
-            crate::warn!("scan_evidence_unused", "dir": old.display().to_string(),
-                "note": "matches are kept in admin.preserve now, with the dashboard's");
-        }
-        let evidence = config.evidence();
+        let creds =
+            crate::config::credentials(&scan.username, &scan.password, &scan.credentials_file)?
+                .context("scan needs username and password for Shield")?;
         Ok(Some(Scanner {
             shield: Shield::new(&scan.shield_url, &creds)?,
-            evidence,
             alert: scan.alert_command.clone(),
+            auto_report: config.ncmec.auto,
+            report_harmful: config.ncmec.report_harmful,
             protected: config.protected(),
             decoding: Semaphore::new(DECODING),
         }))
@@ -217,21 +211,19 @@ impl Scanner {
     }
 
     /// Deal with a match as the dashboard's **Child abuse…** does (see
-    /// `moderate::ban_csam`): the blob is preserved in the evidence folder
-    /// (`admin.preserve`) and banned, with its uploaders but protected keys,
-    /// whose other blobs are suspended and recorded as its context. Its
-    /// record there gains what Shield said, how it came and from what
-    /// address, so the dashboard's Evidence lists it for the NCMEC report.
-    /// Then the alert. `source` is its bytes if it wasn't kept (a match on
-    /// arrival); otherwise the ban preserves it. Where its copy is.
+    /// `moderate::ban_csam`): the blob is held as evidence and banned, with
+    /// its uploaders but protected keys, whose other blobs are suspended and
+    /// recorded as its context. Its record gains what Shield said, how it
+    /// came and from what address, and with `ncmec.auto`, its report is
+    /// queued. Then the alert. `unstored` is the blob if it wasn't kept (a
+    /// match on arrival): it's stored, held, first.
     pub async fn on_match(
         &self,
         m: Match<'_>,
-        source: Option<&Source>,
+        unstored: Option<Ingested>,
         banner: Banner<'_>,
-    ) -> Result<PathBuf> {
+    ) -> Result<()> {
         let at = now();
-        let dir = self.evidence.clone();
         let mut problems = Vec::new();
         let banned_owners: Vec<[u8; 32]> = m
             .owners
@@ -245,16 +237,17 @@ impl Scanner {
             m.verdict.match_type.as_deref().unwrap_or("?"),
             m.via,
         );
-        // Not stored, so no ban will copy it: kept here first.
-        if let Some(src) = source {
-            let kept = crate::moderate::private_dir(&dir).and_then(|()| {
-                src.copy_to(&dir, &m.hash)?;
-                crate::moderate::record_unstored(
-                    &dir, &m.hash, m.size, m.mime, &m.owners, at, &reason,
-                )
-            });
+        // Not stored: kept now, held, so the ban holds it like any other.
+        if let Some(blob) = unstored {
+            let kept = match &banner {
+                Banner::Writer(w, _) => w
+                    .hold(blob, m.owners.first().copied(), at)
+                    .await
+                    .map(|_| ()),
+                Banner::Direct(..) => Err(anyhow::anyhow!("a match on arrival needs the server")),
+            };
             if let Err(e) = kept {
-                problems.push(format!("preserving the blob: {e:#}"));
+                problems.push(format!("keeping the blob: {e:#}"));
             }
         }
         let mut targets = vec![Banned::Blob(m.hash)];
@@ -262,10 +255,10 @@ impl Scanner {
         let job = |targets: Vec<Banned>| BanJob {
             targets,
             reason: reason.clone(),
-            preserve: Some(dir.clone()),
+            hold: true,
             protected: self.protected.clone(),
         };
-        let (removed, suspended) = match banner.ban(job(targets)).await {
+        let (held, suspended) = match banner.ban(job(targets)).await {
             Ok(r) => r,
             Err(e) => {
                 // At least keep the blob itself out; its owners wait for a
@@ -293,11 +286,20 @@ impl Scanner {
             "pdq_quality": m.pdq.quality,
             "problems": problems,
         });
+        let store = banner.store();
         if let Err(e) =
-            crate::moderate::add_detection(&dir, &m.hash, &m.owners, Some(detection.clone()))
+            crate::moderate::add_detection(store, &m.hash, &m.owners, Some(detection.clone()))
         {
             problems.push(format!("recording what Shield said: {e:#}"));
             detection["problems"] = json!(problems);
+        }
+        let harmful = m.verdict.classification == "harmful-abusive-material";
+        let mut queued = false;
+        if self.auto_report && (!harmful || self.report_harmful) {
+            match crate::moderate::queue_report(store, &m.hash, "Arachnid Shield match") {
+                Ok(q) => queued = q,
+                Err(e) => problems.push(format!("queueing its report: {e:#}")),
+            }
         }
         let alert = json!({
             "blob": m.hash.hex(),
@@ -308,38 +310,14 @@ impl Scanner {
             "banned_uploaders": banned_owners.iter().map(hex::encode).collect::<Vec<_>>(),
             "ip": m.ip.map(|ip| ip.to_string()),
             "detection": detection,
-            "removed": removed.iter().map(Hash::hex).collect::<Vec<_>>(),
+            "held": held.iter().map(Hash::hex).collect::<Vec<_>>(),
             "suspended": suspended.iter().map(Hash::hex).collect::<Vec<_>>(),
-            "evidence": dir.join(m.hash.hex()).display().to_string(),
+            "report_queued": queued,
             "problems": problems,
         });
-        crate::error!("scan_match", "blob": m.hash.hex(), "via": m.via, "classification": m.verdict.classification, "uploaders": alert["uploaders"], "ip": alert["ip"], "suspended": suspended.len(), "evidence": alert["evidence"], "problems": alert["problems"]);
-        self.alert(serde_json::to_vec_pretty(&alert)?).await;
-        Ok(dir.join(m.hash.hex()))
-    }
-
-    async fn alert(&self, record: Vec<u8>) {
-        let Some((cmd, args)) = self.alert.split_first() else {
-            return;
-        };
-        let run = async {
-            use tokio::io::AsyncWriteExt;
-            let mut child = tokio::process::Command::new(cmd)
-                .args(args)
-                .stdin(std::process::Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin.write_all(&record).await?;
-            }
-            anyhow::Ok(child.wait().await?)
-        };
-        match tokio::time::timeout(ALERT_TIMEOUT, run).await {
-            Ok(Ok(status)) if status.success() => {}
-            Ok(Ok(status)) => crate::error!("alert_failed", "status": status.to_string()),
-            Ok(Err(e)) => crate::error!("alert_failed", "error": format!("{e:#}")),
-            Err(_) => crate::error!("alert_failed", "error": "timed out"),
-        }
+        crate::error!("scan_match", "blob": m.hash.hex(), "via": m.via, "classification": m.verdict.classification, "uploaders": alert["uploaders"], "ip": alert["ip"], "suspended": suspended.len(), "report_queued": queued, "problems": alert["problems"]);
+        crate::alert::send(&self.alert, serde_json::to_vec_pretty(&alert)?).await;
+        Ok(())
     }
 }
 
@@ -376,6 +354,10 @@ pub(crate) async fn retry_round(app: &'static App, scanner: &Scanner) -> Result<
                 app.writer.unqueue(*hash);
                 continue;
             };
+            if found.record.has(crate::store::flag::HELD) {
+                app.writer.unqueue(*hash);
+                continue;
+            }
             let source = match &found.body {
                 Some(b) => Source::Bytes(b.to_vec()),
                 None => Source::File(app.files.path(hash, false)),
@@ -413,7 +395,7 @@ pub(crate) async fn retry_round(app: &'static App, scanner: &Scanner) -> Result<
                 uploaded: Some(found.record.uploaded),
             };
             scanner
-                .on_match(m, None, Banner::Writer(&app.writer))
+                .on_match(m, None, Banner::Writer(&app.writer, app.store))
                 .await?;
         }
         crate::info!("scan_retried", "blobs": pdqs.len(), "matched": matched);
@@ -482,15 +464,15 @@ pub fn scan_existing(config: &Config, from: u64, limit: Option<u64>, dry_run: bo
                 ip: None,
                 uploaded: Some(rec.uploaded),
             };
-            let dir = runtime.block_on(scanner.on_match(m, None, Banner::Direct(store, files)))?;
-            println!("match\t{}\t{}", rec.hash.hex(), dir.display());
+            runtime.block_on(scanner.on_match(m, None, Banner::Direct(store, files)))?;
+            println!("match\t{}", rec.hash.hex());
         }
         Ok(n)
     };
 
     let mut failure = None;
     store.each_record(1000, |seq, rec| {
-        if failure.is_some() || seq < from || limit.is_some_and(|l| seen >= l) {
+        if failure.is_some() || seq < from || limit.is_some_and(|l| seen >= l) || rec.hidden() {
             return;
         }
         seen += 1;

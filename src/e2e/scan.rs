@@ -93,8 +93,6 @@ fn png(seed: u32) -> Vec<u8> {
 struct Setup {
     s: super::Server,
     shield: Arc<Mock>,
-    /// The evidence folder: the data's own `evidence`.
-    evidence: std::path::PathBuf,
     alerts: std::path::PathBuf,
     _etc: tempfile::TempDir,
 }
@@ -119,11 +117,9 @@ async fn setup_scanning(extra: &str, scan: &str) -> Setup {
         alerts.display(),
     ))
     .await;
-    let evidence = s.app.config.evidence();
     Setup {
         s,
         shield,
-        evidence,
         alerts,
         _etc: etc,
     }
@@ -137,17 +133,28 @@ fn pk(kp: &secp256k1::Keypair) -> [u8; 32] {
     kp.x_only_public_key().0.to_byte_array()
 }
 
-/// The evidence kept of a blob: its record, and its copy if one was made.
-fn kept(evidence: &std::path::Path, h: Hash) -> (Value, Option<Vec<u8>>) {
-    let rec =
-        serde_json::from_slice(&std::fs::read(evidence.join(format!("{}.json", h.hex()))).unwrap())
-            .unwrap();
-    (rec, std::fs::read(evidence.join(h.hex())).ok())
+/// The evidence kept of a blob: its record, and its bytes if it's held.
+fn kept(app: &'static crate::app::App, h: Hash) -> (Value, Option<Vec<u8>>) {
+    let rec = app
+        .store
+        .read(|t| app.store.evidence_of(t, &h))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let held = app
+        .store
+        .find(&h, false)
+        .unwrap()
+        .is_some_and(|f| f.record.has(crate::store::flag::HELD));
+    (
+        rec,
+        held.then(|| crate::ncmec::held_bytes(app.store, app.files, &h).unwrap()),
+    )
 }
 
 /// The blobs banned as CSAM, as the dashboard's Evidence lists them.
-fn flagged(evidence: &std::path::Path) -> Vec<Value> {
-    crate::moderate::evidence(evidence)
+fn flagged(app: &'static crate::app::App) -> Vec<Value> {
+    crate::moderate::evidence(app.store)
         .unwrap()
         .into_iter()
         .filter(|r| r["context_of"].as_array().is_none_or(Vec::is_empty))
@@ -191,13 +198,13 @@ async fn a_match_is_kept_out_preserved_and_its_uploader_banned() {
     // Preserved in the evidence folder, as the dashboard keeps CSAM; the
     // uploader's other blob suspended: hidden, kept in place, and recorded
     // as its context.
-    let (record, copy) = kept(&t.evidence, Hash::of(BAD));
+    let (record, copy) = kept(t.s.app, Hash::of(BAD));
     assert_eq!(copy.unwrap(), BAD);
-    let (context, copy) = kept(&t.evidence, Hash::of(&earlier));
+    let (context, copy) = kept(t.s.app, Hash::of(&earlier));
     assert!(copy.is_none());
     assert_eq!(context["context_of"], json!([Hash::of(BAD).hex()]));
     assert_eq!(context["suspended"], true);
-    assert_eq!(flagged(&t.evidence).len(), 1);
+    assert_eq!(flagged(t.s.app).len(), 1);
     assert_eq!(
         get(Hash::of(&earlier)).await.unwrap().status(),
         StatusCode::NOT_FOUND
@@ -249,7 +256,7 @@ async fn a_match_is_kept_out_preserved_and_its_uploader_banned() {
         upload(&other, BAD).await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
-    let (record, _) = kept(&t.evidence, Hash::of(BAD));
+    let (record, _) = kept(t.s.app, Hash::of(BAD));
     assert_eq!(
         record["owners"],
         json!([hex::encode(pk(&bad)), hex::encode(pk(&other))])
@@ -257,8 +264,8 @@ async fn a_match_is_kept_out_preserved_and_its_uploader_banned() {
     let ds = record["detections"].as_array().unwrap();
     assert_eq!(ds.len(), 2);
     assert_eq!(ds[1]["uploaders"], json!([hex::encode(pk(&other))]));
-    assert_eq!(flagged(&t.evidence).len(), 1);
-    let (context, _) = kept(&t.evidence, Hash::of(b"just text"));
+    assert_eq!(flagged(t.s.app).len(), 1);
+    let (context, _) = kept(t.s.app, Hash::of(b"just text"));
     assert_eq!(context["suspended"], true);
     assert!(s.app.store.is_banned(None, Some(&pk(&other))).unwrap());
 
@@ -306,7 +313,7 @@ async fn an_outage_keeps_uploads_and_asks_again() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
-    let (record, copy) = kept(&t.evidence, Hash::of(BAD));
+    let (record, copy) = kept(t.s.app, Hash::of(BAD));
     assert_eq!(copy.unwrap(), BAD);
     assert_eq!(record["owners"], json!([hex::encode(pk(&kp))]));
     assert_eq!(record["detections"][0]["via"], "retry");
@@ -364,7 +371,7 @@ async fn exempt_keys_lose_the_blob_but_not_the_key() {
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
     let alert: Value = serde_json::from_slice(&std::fs::read(&t.alerts).unwrap()).unwrap();
     assert_eq!(alert["banned_uploaders"], json!([]));
-    assert_eq!(kept(&t.evidence, Hash::of(BAD)).1.unwrap(), BAD);
+    assert_eq!(kept(t.s.app, Hash::of(BAD)).1.unwrap(), BAD);
     let bans = s.app.store.bans().unwrap();
     assert_eq!(bans.len(), 1);
     assert_eq!(bans[0].target, Banned::Blob(Hash::of(BAD)));
@@ -399,7 +406,7 @@ async fn shield_is_asked_before_explicit_media_is_refused() {
         upload(&matched).await.unwrap().status(),
         StatusCode::FORBIDDEN
     );
-    assert!(kept(&t.evidence, Hash::of(&matched)).1.is_some());
+    assert!(kept(t.s.app, Hash::of(&matched)).1.is_some());
     let ban = s
         .app
         .store
@@ -420,7 +427,7 @@ async fn shield_is_asked_before_explicit_media_is_refused() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
-    assert_eq!(flagged(&t.evidence).len(), 1);
+    assert_eq!(flagged(t.s.app).len(), 1);
     let ban = s
         .app
         .store
@@ -429,4 +436,174 @@ async fn shield_is_asked_before_explicit_media_is_refused() {
         .unwrap()
         .unwrap();
     assert!(ban.reason.starts_with("scan"), "{}", ban.reason);
+}
+
+/// NCMEC's reporting API, as far as these tests need: it can be made to
+/// fail, and keeps what it was sent.
+struct Ncmec {
+    url: String,
+    down: AtomicBool,
+    sent: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+async fn ncmec() -> Arc<Ncmec> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let n = Arc::new(Ncmec {
+        url: format!("http://{}/ispws", listener.local_addr().unwrap()),
+        down: AtomicBool::new(false),
+        sent: Default::default(),
+    });
+    let state = n.clone();
+    tokio::spawn(crate::server::serve(
+        listener,
+        move |req: hyper::Request<hyper::body::Incoming>, _| {
+            let n = state.clone();
+            async move {
+                let path = req.uri().path().trim_start_matches("/ispws").to_string();
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                n.sent
+                    .lock()
+                    .unwrap()
+                    .push((path.clone(), String::from_utf8_lossy(&body).into_owned()));
+                let xml = |s: &str| {
+                    let mut r = hyper::Response::new(http_body_util::Full::new(
+                        bytes::Bytes::from(s.to_string()),
+                    ));
+                    r.headers_mut()
+                        .insert("content-type", "application/xml".parse().unwrap());
+                    r
+                };
+                if n.down.load(Ordering::SeqCst) && path == "/upload" {
+                    return xml(
+                        "<reportResponse><responseCode>3000</responseCode><responseDescription>Server error</responseDescription></reportResponse>",
+                    );
+                }
+                match path.as_str() {
+                    "/submit" => xml(
+                        "<reportResponse><responseCode>0</responseCode><reportId>4564654</reportId></reportResponse>",
+                    ),
+                    "/upload" => xml(
+                        "<reportResponse><responseCode>0</responseCode><reportId>4564654</reportId><fileId>f1</fileId></reportResponse>",
+                    ),
+                    "/finish" => xml(
+                        "<reportDoneResponse><responseCode>0</responseCode><reportId>4564654</reportId></reportDoneResponse>",
+                    ),
+                    _ => xml(
+                        "<reportResponse><responseCode>0</responseCode><responseDescription>ok</responseDescription></reportResponse>",
+                    ),
+                }
+            }
+        },
+        tokio_util::sync::CancellationToken::new(),
+    ));
+    n
+}
+
+#[tokio::test]
+async fn matches_are_reported_by_themselves_and_failures_tried_again() {
+    let n = ncmec().await;
+    let t = setup(&format!(
+        "[ncmec]\nusername = \"u\"\npassword = \"p\"\nurl = {:?}\nauto = true\n\
+         first_name = \"A\"\nlast_name = \"G\"\nemail = \"abuse@example.com\"\n",
+        n.url
+    ))
+    .await;
+    let (s, c) = (&t.s, client());
+    let kp = keypair();
+    let r = c
+        .put(format!("{}/upload", s.url))
+        .header("authorization", auth(&kp, &[Hash::of(BAD)]))
+        .body(BAD.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let (rec, copy) = kept(s.app, Hash::of(BAD));
+    assert_eq!(copy.unwrap(), BAD, "refused on upload, and held");
+    assert_eq!(rec["report_state"]["status"], "queued");
+
+    // NCMEC failing: the report is withdrawn, and tried again later.
+    let client = crate::ncmec::Client::open(&s.app.config).unwrap().unwrap();
+    n.down.store(true, Ordering::SeqCst);
+    assert_eq!(crate::ncmec::file_due(s.app, &client).await, 0);
+    let (rec, _) = kept(s.app, Hash::of(BAD));
+    assert_eq!(rec["report_state"]["status"], "failed");
+    assert_eq!(rec["report_state"]["attempts"], 1);
+    assert!(rec["report_state"]["next_try"].as_u64().unwrap() > now());
+    assert!(n.sent.lock().unwrap().iter().any(|(p, _)| p == "/retract"));
+    assert_eq!(
+        crate::ncmec::file_due(s.app, &client).await,
+        0,
+        "not due yet"
+    );
+
+    // Its wait up, and NCMEC back: filed, its number noted.
+    crate::moderate::update(s.app.store, &Hash::of(BAD), |r, _| {
+        r["report_state"]["next_try"] = 0.into();
+        Ok(())
+    })
+    .unwrap();
+    n.down.store(false, Ordering::SeqCst);
+    n.sent.lock().unwrap().clear();
+    assert_eq!(crate::ncmec::file_due(s.app, &client).await, 1);
+    let (rec, _) = kept(s.app, Hash::of(BAD));
+    assert_eq!(rec["reported"]["id"], "4564654");
+    assert!(rec["report_state"].is_null());
+    let sent = n.sent.lock().unwrap().clone();
+    let of = |p: &str| {
+        sent.iter()
+            .find(|(q, _)| q == p)
+            .map(|(_, b)| b.clone())
+            .unwrap()
+    };
+    let report = of("/submit");
+    assert!(report.contains(&format!(
+        "<espIdentifier>{}</espIdentifier>",
+        hex::encode(pk(&kp))
+    )));
+    assert!(report.contains("<ipAddress>127.0.0.1</ipAddress>"));
+    assert!(of("/fileinfo").contains("<fileViewedByEsp>false</fileViewedByEsp>"));
+    assert!(of("/fileinfo").contains("<publiclyAvailable>false</publiclyAvailable>"));
+    assert!(sent.iter().any(|(p, _)| p == "/finish"));
+    // Reported, it's not filed again.
+    assert_eq!(crate::ncmec::file_due(s.app, &client).await, 0);
+    let history = s.app.store.history(None, 50).unwrap();
+    for e in ["report_queued", "report_failed", "reported"] {
+        assert!(history.iter().any(|h| h["event"] == e), "{e}");
+    }
+}
+
+#[tokio::test]
+async fn evidence_folders_are_brought_into_the_store() {
+    let t = setup("").await;
+    let s = &t.s;
+    let dir = tempfile::tempdir().unwrap();
+    let large: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    for (data, ctx) in [(&BAD.to_vec(), vec![]), (&large, vec![Hash::of(BAD).hex()])] {
+        let h = Hash::of(data).hex();
+        std::fs::write(dir.path().join(&h), data).unwrap();
+        let rec = json!({ "sha256": h, "size": data.len(), "type": "image/jpeg", "uploaded": 5,
+            "owners": ["ab".repeat(32)], "banned": 6, "reason": "CSAM", "context_of": ctx,
+            "reported": { "id": "77", "at": 7 } });
+        std::fs::write(dir.path().join(format!("{h}.json")), rec.to_string()).unwrap();
+    }
+    let (records, held) = crate::moderate::migrate(s.app.store, s.app.files, dir.path()).unwrap();
+    assert_eq!((records, held), (2, 2));
+    assert_eq!(
+        std::fs::read_dir(dir.path()).unwrap().count(),
+        0,
+        "moved, not copied"
+    );
+    for data in [&BAD.to_vec(), &large] {
+        let (rec, copy) = kept(s.app, Hash::of(data));
+        assert_eq!(&copy.unwrap(), data);
+        assert_eq!(rec["reported"]["id"], "77");
+        let r = client()
+            .get(format!("{}/{}", s.url, Hash::of(data).hex()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "held, never served");
+    }
+    assert_eq!(flagged(s.app).len(), 1);
 }

@@ -553,7 +553,7 @@ async fn refusals_are_bans_and_can_be_lifted() {
         StatusCode::CREATED
     );
     let h = Hash::of(&grey);
-    crate::moderate::ban(&s.app.config, &[Banned::Blob(h)], "test", None).unwrap();
+    crate::moderate::ban(&s.app.config, &[Banned::Blob(h)], "test", false).unwrap();
     let r = client()
         .get(format!("{}/{}", s.url, h.hex()))
         .send()

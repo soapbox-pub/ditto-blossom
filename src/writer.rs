@@ -81,15 +81,16 @@ pub enum BrotliCopy {
     None,
 }
 
-/// A ban for the writer to carry out: what, why, and where to preserve
-/// what it removes.
-/// The blobs a ban removed, and those it suspended.
+/// The blobs a ban took out of view (removed, or held as evidence), and
+/// those it suspended.
 pub type BanDone = (Vec<Hash>, Vec<Hash>);
 
+/// A ban for the writer to carry out: what, why, and whether what it names
+/// is held as evidence rather than removed.
 pub struct BanJob {
     pub targets: Vec<Banned>,
     pub reason: String,
-    pub preserve: Option<std::path::PathBuf>,
+    pub hold: bool,
     /// Keys it mustn't name (see `Config::protected`).
     pub protected: crate::moderate::Protected,
 }
@@ -114,6 +115,8 @@ struct Insert {
     now: u64,
     /// Kept without Shield's say: queue it to be asked again.
     unasked: bool,
+    /// Kept as evidence, whatever's banned: a match refused on upload.
+    hold: bool,
 }
 
 #[derive(Clone)]
@@ -154,6 +157,20 @@ impl Writer {
             owner,
             now,
             unasked,
+            hold: false,
+        };
+        self.ask(|r| Job::Insert(job, r)).await
+    }
+
+    /// Keep a blob that's not to be served, as evidence: a match refused on
+    /// upload, banned next. Stored whatever's banned already.
+    pub async fn hold(&self, blob: Ingested, owner: Option<[u8; 32]>, now: u64) -> Result<Stored> {
+        let job = Insert {
+            blob,
+            owner,
+            now,
+            unasked: false,
+            hold: true,
         };
         self.ask(|r| Job::Insert(job, r)).await
     }
@@ -243,16 +260,15 @@ fn batch(store: &'static Store, files: &'static Files, jobs: Vec<Job>) {
             Job::Ban(job, reply) => {
                 let r = crate::moderate::ban_txn(
                     store,
-                    files,
                     &mut txn,
                     &job.targets,
                     &job.reason,
-                    job.preserve.as_deref(),
+                    job.hold,
                     crate::upload::now(),
                     &job.protected,
                 )
                 .map(|done| {
-                    let removed = done
+                    let mut gone: Vec<Hash> = done
                         .removed
                         .into_iter()
                         .map(|(seq, rec)| {
@@ -260,7 +276,8 @@ fn batch(store: &'static Store, files: &'static Files, jobs: Vec<Job>) {
                             rec.hash
                         })
                         .collect();
-                    (removed, done.suspended.iter().map(|r| r.hash).collect())
+                    gone.extend(done.held.iter().map(|r| r.hash));
+                    (gone, done.suspended.iter().map(|r| r.hash).collect())
                 });
                 replies.push(Reply::Ban(reply, r));
             }
@@ -294,7 +311,7 @@ fn batch(store: &'static Store, files: &'static Files, jobs: Vec<Job>) {
                         .record(&txn, seq)?
                         .context("a blob without its record")?;
                     // Kept for whoever lifts or reviews the ban, not its uploader.
-                    if rec.has(flag::SUSPENDED) {
+                    if rec.has(flag::SUSPENDED) || rec.has(flag::HELD) {
                         return Ok(Deleted::NotOwned);
                     }
                     if !store.remove_owner(&mut txn, seq, rec.uploaded, &owner)? {
@@ -414,14 +431,19 @@ fn insert(
         owner,
         now,
         unasked,
+        hold,
     } = job;
-    if store.banned(txn, Some(&blob.hash), owner.as_ref())? {
+    if !hold && store.banned(txn, Some(&blob.hash), owner.as_ref())? {
         return Err(Refused.into());
     }
     if let Some(seq) = store.seq_of(txn, &blob.hash)? {
-        let record = store
+        let mut record = store
             .record(txn, seq)?
             .context("a blob without its record")?;
+        if hold && !record.has(flag::HELD) {
+            record.flags |= flag::HELD;
+            store.update(txn, seq, &record)?;
+        }
         if let Some(pk) = owner {
             store.add_owner(txn, seq, record.uploaded, &pk)?;
         }
@@ -437,7 +459,8 @@ fn insert(
         uploaded: now,
         mime: blob.mime,
         flags: if inline { flag::INLINE } else { 0 }
-            | if blob.unscanned { flag::UNSCANNED } else { 0 },
+            | if blob.unscanned { flag::UNSCANNED } else { 0 }
+            | if hold { flag::HELD } else { 0 },
         br_size: 0,
     };
     let seq = store.next_seq(txn)?;

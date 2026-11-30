@@ -504,33 +504,21 @@ async fn bans_keep_blobs_and_uploaders_out() {
         );
     }
 
-    let kept_copies = tempfile::tempdir().unwrap();
     let gone = crate::moderate::ban_in(
         s.app.store,
         s.app.files,
         &[Banned::Pubkey(pk(&bad))],
         "csam",
-        Some(kept_copies.path()),
+        false,
         &Default::default(),
     )
     .unwrap();
-    // Its blobs are suspended, not deleted: recorded, readable only by their
-    // owner, with who owned them and why, but not copied, as they're kept.
+    // Its blobs are suspended, not deleted: hidden, but kept, file and all,
+    // and not banned.
     assert_eq!(gone.len(), 2);
     for data in [&small, &large] {
-        use std::os::unix::fs::PermissionsExt;
-        let h = Hash::of(data).hex();
-        assert!(!kept_copies.path().join(&h).exists());
-        let json = kept_copies.path().join(format!("{h}.json"));
-        assert_eq!(json.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-        let meta: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(json).unwrap()).unwrap();
-        assert_eq!(meta["sha256"], h);
-        assert_eq!(meta["size"], data.len());
-        assert_eq!(meta["owners"], serde_json::json!([hex::encode(pk(&bad))]));
-        assert_eq!(meta["reason"], "uploader banned: csam");
-        assert_eq!(meta["suspended"], true);
-        // Hidden, but kept, file and all, and not banned.
+        let f = s.app.store.find(&Hash::of(data), false).unwrap().unwrap();
+        assert!(f.record.has(crate::store::flag::SUSPENDED));
         assert_eq!(
             get(Hash::of(data)).await.unwrap().status(),
             StatusCode::NOT_FOUND
@@ -540,17 +528,15 @@ async fn bans_keep_blobs_and_uploaders_out() {
     assert!(s.app.files.path(&Hash::of(&large), false).exists());
     // A blob someone else owns too is left alone, both its owners kept.
     let h = Hash::of(&shared);
-    assert!(
-        !kept_copies
-            .path()
-            .join(format!("{}.json", h.hex()))
-            .exists()
-    );
     assert_eq!(get(h).await.unwrap().status(), StatusCode::OK);
     assert!(s.app.store.is_owner(&h, &pk(&good)).unwrap());
     assert!(s.app.store.is_owner(&h, &pk(&bad)).unwrap());
     assert_eq!(get(Hash::of(&kept)).await.unwrap().status(), StatusCode::OK);
     assert_eq!(s.app.store.bans().unwrap().len(), 1);
+    assert!(
+        s.app.store.all_evidence().unwrap().is_empty(),
+        "no CSAM named"
+    );
 
     // The banned key can't upload anything, even new bytes.
     let r = upload(&bad, b"anything new").send().await.unwrap();
@@ -606,22 +592,49 @@ async fn bans_keep_blobs_and_uploaders_out() {
         StatusCode::CREATED
     );
 
-    // A blob banned by name is removed, preserved, and kept out for anyone.
-    let dir = tempfile::tempdir().unwrap();
+    // A blob banned by name with hold is kept where it is, as evidence:
+    // never served, not deletable, and kept out for anyone.
     crate::moderate::ban_in(
         s.app.store,
         s.app.files,
         &[Banned::Blob(Hash::of(&large))],
         "csam",
-        Some(dir.path()),
+        true,
         &Default::default(),
     )
     .unwrap();
+    assert!(s.app.files.path(&Hash::of(&large), false).exists());
+    let f = s.app.store.find(&Hash::of(&large), false).unwrap().unwrap();
+    assert!(f.record.has(crate::store::flag::HELD));
+    let rec = s
+        .app
+        .store
+        .read(|t| s.app.store.evidence_of(t, &Hash::of(&large)))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec["held"], true);
+    assert_eq!(rec["owners"], serde_json::json!([hex::encode(pk(&bad))]));
+    let r = c
+        .delete(format!("{}/{}", s.url, Hash::of(&large).hex()))
+        .header("authorization", auth(&bad, "delete", &[Hash::of(&large)]))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(
-        std::fs::read(dir.path().join(Hash::of(&large).hex())).unwrap(),
-        large
+        r.status(),
+        StatusCode::NOT_FOUND,
+        "its uploader can't delete evidence"
     );
-    assert!(!s.app.files.path(&Hash::of(&large), false).exists());
+    let r = c
+        .get(format!("{}/list/{}", s.url, hex::encode(pk(&bad))))
+        .send()
+        .await
+        .unwrap();
+    if r.status() == StatusCode::OK {
+        let listed: serde_json::Value = r.json().await.unwrap();
+        assert!(!listed.to_string().contains(&Hash::of(&large).hex()));
+    }
     let r = upload(&good, &large)
         .header("x-sha-256", Hash::of(&large).hex())
         .send()
@@ -661,23 +674,16 @@ async fn protected_keys_cant_be_banned() {
         s.app.files,
         &[Banned::Blob(Hash::of(&bad)), Banned::Pubkey(pk)],
         "csam",
-        None,
+        false,
         &protected,
     )
     .unwrap_err();
     assert!(format!("{e:#}").contains("protected"), "{e:#}");
     assert!(s.app.store.bans().unwrap().is_empty());
     // As the uploader of CSAM: the blob goes, the key and its others stay.
-    let dir = tempfile::tempdir().unwrap();
-    let (gone, uploaders) = crate::moderate::ban_csam(
-        s.app.store,
-        s.app.files,
-        &[Hash::of(&bad)],
-        &[],
-        dir.path(),
-        &protected,
-    )
-    .unwrap();
+    let (gone, uploaders) =
+        crate::moderate::ban_csam(s.app.store, s.app.files, &[Hash::of(&bad)], &[], &protected)
+            .unwrap();
     assert_eq!((gone.len(), uploaders), (1, 0));
     assert!(!s.app.store.is_banned(None, Some(&pk)).unwrap());
     let get = |h: Hash| c.get(format!("{}/{}", s.url, h.hex())).send();

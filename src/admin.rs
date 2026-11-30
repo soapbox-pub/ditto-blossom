@@ -210,6 +210,18 @@ async fn api(
             Err(r) => return r,
         },
         (&Method::GET, "/api/evidence") => evidence(app),
+        (&Method::GET, "/api/history") => history(app, req.uri().query()),
+        (&Method::GET, p) if p.starts_with("/api/evidence/preview/") => {
+            preview(app, &p["/api/evidence/preview/".len()..])
+        }
+        (&Method::POST, "/api/evidence/report") => match body(req).await {
+            Ok(b) => report(app, admin, &b).await,
+            Err(r) => return r,
+        },
+        (&Method::POST, "/api/evidence/hold") => match body(req).await {
+            Ok(b) => hold(app, admin, &b).await,
+            Err(r) => return r,
+        },
         (&Method::POST, "/api/evidence/reported") => match body(req).await {
             Ok(b) => reported(app, admin, &b).await,
             Err(r) => return r,
@@ -422,9 +434,10 @@ fn cached_urls(app: &App, removed: &[Record]) -> Vec<String> {
 }
 
 fn stats(app: &'static App) -> Answer {
-    let evidence: Vec<Value> = crate::moderate::evidence(&app.config.evidence())?
+    // What's this server's to report: banned as CSAM here, not by a peer.
+    let evidence: Vec<Value> = crate::moderate::evidence(app.store)?
         .into_iter()
-        .filter(flagged)
+        .filter(|r| flagged(r) && r["found_by_peer"].is_null())
         .collect();
     let blobs = app.store.count()?;
     let ((banned_blobs, banned_pubkeys), reports) = app
@@ -702,6 +715,7 @@ fn record(app: &App, rec: &Record) -> Value {
         "type": rec.mime,
         "uploaded": rec.uploaded,
         "unscanned": rec.has(flag::UNSCANNED),
+        "suspended": rec.has(flag::SUSPENDED),
         "url": blob_url(app, &rec.hash, rec.mime.as_deref()),
     })
 }
@@ -824,7 +838,7 @@ fn pubkey(app: &'static App, hex: &str, query: Option<&str>) -> Answer {
         "ban": ban.as_ref().map(ban_json),
         "owned": owned,
         "stats": stats,
-        "blobs": recs.iter().map(|r| record(app, r)).collect::<Vec<_>>(),
+        "blobs": recs.iter().filter(|r| !r.has(flag::HELD)).map(|r| record(app, r)).collect::<Vec<_>>(),
         "next": (recs.len() == PAGE_SIZE).then(|| recs.last().map(|r| r.hash.hex())).flatten(),
     }))
 }
@@ -894,7 +908,7 @@ async fn ban(app: &'static App, admin: [u8; 32], body: &[u8]) -> Answer {
     let (blobs, pubkeys) = (t.blobs.len(), t.pubkeys.len());
     let (removed, reason) = tokio::task::spawn_blocking(move || {
         let protected = app.config.protected();
-        crate::moderate::ban_in(app.store, app.files, &targets, &reason, None, &protected)
+        crate::moderate::ban_in(app.store, app.files, &targets, &reason, false, &protected)
             .map(|r| (r, reason))
     })
     .await
@@ -907,11 +921,7 @@ async fn ban(app: &'static App, admin: [u8; 32], body: &[u8]) -> Answer {
     Ok(answer)
 }
 
-/// Whether an evidence record is of a blob banned as CSAM, rather than one
-/// kept as its context.
-fn flagged(rec: &Value) -> bool {
-    rec["context_of"].as_array().is_none_or(Vec::is_empty)
-}
+use crate::moderate::flagged;
 
 fn one_hash(body: &[u8]) -> Result<(Hash, Value), Failure> {
     let v: Value = serde_json::from_slice(body)
@@ -924,25 +934,40 @@ fn one_hash(body: &[u8]) -> Result<(Hash, Value), Failure> {
 }
 
 /// `POST /api/csam {"sha256"}`: ban a blob as child sexual abuse material,
-/// and everyone who uploaded it, keeping a copy of the blob before it's
-/// removed. Their other blobs are removed too, and kept as its context.
+/// and everyone who uploaded it: the blob is held where it is as evidence,
+/// their other blobs suspended and recorded as its context. With
+/// `ncmec.auto`, its report is queued.
 async fn csam(app: &'static App, admin: [u8; 32], body: &[u8]) -> Answer {
     let (hash, _) = one_hash(body)?;
-    let dir = app.config.evidence();
-    let (removed, uploaders, unlearned) = tokio::task::spawn_blocking(move || {
+    let by = hex::encode(admin);
+    let (removed, uploaders, unlearned, queued) = tokio::task::spawn_blocking(move || {
         let (removed, uploaders) = crate::moderate::ban_csam(
             app.store,
             app.files,
             &[hash],
             &[],
-            &dir,
             &app.config.protected(),
         )?;
+        let kept = app.store.read(|t| app.store.evidence_of(t, &hash))??.is_some();
+        if kept {
+            crate::moderate::add_detection(
+                app.store,
+                &hash,
+                &[],
+                Some(json!({ "by": "an admin", "via": "dashboard", "at": now(), "admin": by, "classification": "csam" })),
+            )?;
+        }
+        let queued = kept
+            && app.config.ncmec.auto
+            && crate::moderate::queue_report(app.store, &hash, "banned as CSAM on the dashboard")?;
+        if queued {
+            app.report_now.notify_one();
+        }
         // Nothing it banned stays in what the scanner is trained on.
         let mut gone: Vec<String> = removed.iter().map(|r| r.hash.hex()).collect();
         gone.push(hash.hex());
         let unlearned = unlearn(app, &gone)?;
-        anyhow::Ok((removed, uploaders, unlearned))
+        anyhow::Ok((removed, uploaders, unlearned, queued))
     })
     .await
     .map_err(|e| Failure::Internal(e.into()))??;
@@ -952,14 +977,15 @@ async fn csam(app: &'static App, admin: [u8; 32], body: &[u8]) -> Answer {
     let mut answer = json!({ "urls": cached_urls(app, &removed) });
     answer["kept"] = kept.into();
     answer["uploaders"] = uploaders.into();
+    answer["report_queued"] = queued.into();
     Ok(answer)
 }
 
 /// `GET /api/evidence`: each blob banned as CSAM, with what a report needs,
-/// whether it's been reported, and how many more were kept as its context.
+/// its report (made, queued or failed), and how many more were kept as its
+/// context.
 fn evidence(app: &'static App) -> Answer {
-    let dir = app.config.evidence();
-    let all = crate::moderate::evidence(&dir)?;
+    let all = crate::moderate::evidence(app.store)?;
     let items: Vec<Value> = all
         .iter()
         .filter(|r| flagged(r))
@@ -975,11 +1001,88 @@ fn evidence(app: &'static App) -> Answer {
                 .count();
             let mut v = r.clone();
             v["context"] = context.into();
-            v["path"] = dir.join(hex).display().to_string().into();
+            v["path"] = match Hash::parse(hex.as_bytes()) {
+                Some(_) if !r["held"].as_bool().unwrap_or(false) => Value::Null,
+                Some(h) => match app.store.find(&h, false) {
+                    Ok(Some(f)) if f.body.is_some() => "in the database (small file)".into(),
+                    Ok(Some(_)) => app.files.path(&h, false).display().to_string().into(),
+                    _ => Value::Null,
+                },
+                None => Value::Null,
+            };
             v
         })
         .collect();
-    Ok(json!({ "dir": dir.display().to_string(), "items": items }))
+    Ok(json!({
+        "items": items,
+        "reporting": crate::config::credentials(&app.config.ncmec.username, &app.config.ncmec.password, &app.config.ncmec.credentials_file).ok().flatten().is_some(),
+        "auto": app.config.ncmec.auto,
+    }))
+}
+
+/// `GET /api/history?before=N`: what was done, newest first.
+fn history(app: &'static App, query: Option<&str>) -> Answer {
+    let before = query
+        .and_then(|q| q.strip_prefix("before="))
+        .and_then(|n| n.parse().ok());
+    Ok(json!({ "items": app.store.history(before, 100)? }))
+}
+
+/// `GET /api/evidence/preview/<sha256>`: the report that would be sent.
+fn preview(app: &'static App, hex: &str) -> Answer {
+    let hash = Hash::parse(hex.as_bytes())
+        .ok_or_else(|| Failure::Bad("Name a blob by its SHA-256".into()))?;
+    let xml = crate::ncmec::preview(&app.config, app.store, &hash)
+        .map_err(|e| Failure::Bad(format!("{e:#}")))?;
+    Ok(json!({ "xml": xml }))
+}
+
+/// `POST /api/evidence/report {"sha256"}`: queue a blob's report to NCMEC,
+/// to be filed in a moment.
+async fn report(app: &'static App, admin: [u8; 32], body: &[u8]) -> Answer {
+    let (hash, _) = one_hash(body)?;
+    if crate::ncmec::Client::open(&app.config)
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return Err(Failure::Bad(
+            "No CyberTipline login is set up: ncmec.username and password".into(),
+        ));
+    }
+    let by = hex::encode(admin);
+    tokio::task::spawn_blocking(move || {
+        crate::moderate::update(app.store, &hash, |r, txn| {
+            if !r["reported"].is_null() {
+                anyhow::bail!("It was reported already, as {}", r["reported"]["id"]);
+            }
+            let at = now();
+            r["report_state"] = json!({ "status": "queued", "queued_at": at, "attempts": 0, "next_try": at });
+            app.store.log(txn, at, json!({ "event": "report_queued", "blob": hash.hex(), "why": "asked for on the dashboard", "by": by }))
+        })
+    })
+    .await
+    .map_err(|e| Failure::Internal(e.into()))?
+    .map_err(|e| Failure::Bad(format!("{e:#}")))?;
+    app.report_now.notify_one();
+    crate::info!("admin_report_queued", "admin": hex::encode(admin), "blob": hash.hex());
+    Ok(json!({ "queued": true }))
+}
+
+/// `POST /api/evidence/hold {"sha256", "hold": true|false}`: set or lift a
+/// legal hold, which keeps it past its year.
+async fn hold(app: &'static App, admin: [u8; 32], body: &[u8]) -> Answer {
+    let (hash, v) = one_hash(body)?;
+    let on = v["hold"].as_bool().unwrap_or(true);
+    let by = hex::encode(admin);
+    tokio::task::spawn_blocking(move || {
+        crate::moderate::legal_hold(app.store, &hash, on, Some(&by))
+    })
+    .await
+    .map_err(|e| Failure::Internal(e.into()))?
+    .map_err(|e| Failure::Bad(format!("{e:#}")))?;
+    crate::info!("admin_legal_hold", "admin": hex::encode(admin), "blob": hash.hex(), "hold": on);
+    Ok(json!({ "hold": on }))
 }
 
 /// `POST /api/evidence/reported {"sha256", "report"}`: note the CyberTipline
@@ -990,11 +1093,10 @@ async fn reported(app: &'static App, admin: [u8; 32], body: &[u8]) -> Answer {
     if id.is_empty() || id.len() > 100 {
         return Err(Failure::Bad("Give the CyberTipline report's number".into()));
     }
-    let dir = app.config.evidence();
     let (at, report) = (now(), id.clone());
     let noted = tokio::task::spawn_blocking(move || {
         let _held = app.admin.noting.lock();
-        crate::moderate::reported(&dir, &hash, &report, at)
+        crate::moderate::reported(app.store, &hash, &report, at)
     })
     .await
     .map_err(|e| Failure::Internal(e.into()))??;
@@ -1234,7 +1336,8 @@ fn media(app: &'static App, query: Option<&str>) -> Answer {
         let (found, more) = app
             .store
             .recent(next, page - recs.len(), MEDIA_BUDGET, |rec| {
-                wanted(crate::scan::kind(rec.mime.as_deref()))
+                !rec.hidden()
+                    && wanted(crate::scan::kind(rec.mime.as_deref()))
                     && !(fresh
                         && (labels.contains_key(&rec.hash.hex())
                             || with_reviewed(app, |set| set.contains(&rec.hash.0))
@@ -1303,6 +1406,10 @@ async fn thumb(app: &'static App, hex: &str, query: Option<&str>) -> Response<Bo
     };
     // Only what's stored now, made or kept: a removed blob is never shown.
     let found = match app.store.find(&hash, false) {
+        // Evidence is never shown, even to admins.
+        Ok(Some(f)) if f.record.has(flag::HELD) => {
+            return error(StatusCode::NOT_FOUND, "It's held as evidence");
+        }
         Ok(Some(f)) => f,
         Ok(None) => {
             let mut made = app.admin.thumbs.made.lock();

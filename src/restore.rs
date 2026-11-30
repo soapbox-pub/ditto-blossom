@@ -210,7 +210,14 @@ mod tests {
                 .unwrap();
             txn.commit().unwrap();
         }
+        // Copies, as a ban kept them before blobs were held in place.
         let kept = tempfile::tempdir().unwrap();
+        for data in [&small, &large, &bad] {
+            let h = Hash::of(data).hex();
+            std::fs::write(kept.path().join(&h), data).unwrap();
+            let meta = serde_json::json!({ "owners": [hex::encode(pk)], "type": "image/png" });
+            std::fs::write(kept.path().join(format!("{h}.json")), meta.to_string()).unwrap();
+        }
         crate::moderate::ban_in(
             s.app.store,
             s.app.files,
@@ -220,7 +227,7 @@ mod tests {
                 Banned::Blob(Hash::of(&bad)),
             ],
             "test",
-            Some(kept.path()),
+            false,
             &Default::default(),
         )
         .unwrap();

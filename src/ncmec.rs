@@ -2,25 +2,29 @@
 //! (<https://report.cybertip.org/ispws/documentation/>), as US law has a
 //! provider report apparent CSAM it finds (18 U.S.C. § 2258A).
 //!
-//! A report is made of a blob kept in the evidence folder (see `moderate`):
-//! its record says who uploaded it, when, from what address and what found
-//! it. The report is opened with that, the blob uploaded with its details,
-//! and the report finished; NCMEC's number for it is then noted on the
-//! record, which starts the year the evidence is kept for. If anything
-//! fails before it's finished, the report is withdrawn.
+//! A report is made of a blob held as evidence (see `moderate`): its record
+//! says who uploaded it, when, from what address and what found it. The
+//! report is opened with that, the blob uploaded with its details, and the
+//! report finished; NCMEC's number for it is then noted on the record, which
+//! starts the year the evidence is kept for. If anything fails before it's
+//! finished, the report is withdrawn, and tried again later.
+//!
+//! The server files what's queued (see `moderate::queue_report`): by
+//! itself with `ncmec.auto`, or when an admin asks on the dashboard.
 //!
 //! Nobody here looks at the file: the report says so (`fileViewedByEsp`),
 //! and says what matched it instead.
 
 use std::fmt::Write as _;
-use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
+use crate::blobs::Files;
 use crate::config::Config;
 use crate::hash::Hash;
+use crate::store::Store;
 
 pub const PRODUCTION: &str = "https://report.cybertip.org/ispws";
 const INCIDENT: &str = "Child Pornography (possession, manufacture, and distribution)";
@@ -65,20 +69,20 @@ impl Reporter {
 }
 
 impl Client {
-    pub fn open(config: &Config) -> Result<Client> {
-        let path = config
-            .ncmec
-            .credentials_file
-            .as_ref()
-            .context("ncmec needs credentials_file")?;
-        let creds = std::fs::read_to_string(path)
-            .with_context(|| format!("Could not read {}", path.display()))?;
+    /// `None` if no login is set.
+    pub fn open(config: &Config) -> Result<Option<Client>> {
+        let n = &config.ncmec;
+        let Some(creds) =
+            crate::config::credentials(&n.username, &n.password, &n.credentials_file)?
+        else {
+            return Ok(None);
+        };
         let (user, password) = creds
             .trim()
             .split_once(':')
             .context("CyberTipline credentials should be username:password")?;
         crate::install_crypto();
-        Ok(Client {
+        Ok(Some(Client {
             url: config
                 .ncmec
                 .url
@@ -93,7 +97,7 @@ impl Client {
                 .timeout(TIMEOUT)
                 .no_proxy()
                 .build()?,
-        })
+        }))
     }
 
     async fn send(&self, req: reqwest::RequestBuilder, what: &str) -> Result<String> {
@@ -203,14 +207,12 @@ impl Client {
         .map(|_| ())
     }
 
-    /// File a report of the blob `rec` describes, with its bytes from `dir`.
-    /// NCMEC's report id.
-    pub async fn file(&self, reporter: &Reporter, rec: &Value, dir: &Path) -> Result<String> {
+    /// File a report of the blob `rec` describes, with its `bytes`. NCMEC's
+    /// report id.
+    pub async fn file(&self, reporter: &Reporter, rec: &Value, bytes: Vec<u8>) -> Result<String> {
         let hex = rec["sha256"]
             .as_str()
             .context("A record without its hash")?;
-        let bytes = std::fs::read(dir.join(hex))
-            .with_context(|| format!("No copy of {hex} is kept to report"))?;
         if Hash::of(&bytes).hex() != hex {
             bail!("The copy of {hex} doesn't hash to it");
         }
@@ -533,74 +535,239 @@ fn md5_hex(bytes: &[u8]) -> String {
     hex::encode(Md5::digest(bytes))
 }
 
-/// `ditto-blossom report`: file a report of each blob named (or, with
-/// `all`, of each banned as CSAM and not yet reported), or with `dry_run`,
-/// print what would be sent.
-pub fn run(config: &Config, hashes: &[Hash], all: bool, dry_run: bool) -> Result<()> {
-    let dir = config.evidence();
+/// The bytes of a blob held as evidence.
+pub fn held_bytes(store: &'static Store, files: &Files, hash: &Hash) -> Result<Vec<u8>> {
+    let found = store
+        .find(hash, false)?
+        .with_context(|| format!("{} isn't kept any more", hash.hex()))?;
+    match found.body {
+        Some(b) => Ok(b.to_vec()),
+        None => std::fs::read(files.path(hash, false))
+            .with_context(|| format!("The file of {} is missing", hash.hex())),
+    }
+}
+
+/// A record with what a report adds to it: how many other files of its
+/// uploaders are kept as its context.
+fn for_report(records: &[Value], rec: &Value) -> Value {
+    let hex = rec["sha256"].as_str().unwrap_or_default();
+    let mut rec = rec.clone();
+    rec["context_files"] = (records
+        .iter()
+        .filter(|o| {
+            o["context_of"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|h| h == hex))
+        })
+        .count() as u64)
+        .into();
+    rec
+}
+
+/// What would be sent for a blob held as evidence: its report and file
+/// details, as XML, the report and file ids left to fill in.
+pub fn preview(config: &Config, store: &'static Store, hash: &Hash) -> Result<String> {
     let reporter = Reporter::of(config)?;
-    let records = crate::moderate::evidence(&dir)?;
-    let mut chosen: Vec<&Value> = Vec::new();
-    for h in hashes {
-        let hex = h.hex();
-        let rec = records
-            .iter()
-            .find(|r| r["sha256"] == hex.as_str())
-            .with_context(|| format!("No evidence is kept of {hex}"))?;
-        if rec["context_of"].as_array().is_some_and(|c| !c.is_empty()) {
-            bail!("{hex} is kept as another's context, not banned as CSAM itself");
-        }
-        if let Some(id) = rec["reported"]["id"].as_str() {
-            bail!("{hex} was reported already, as {id}");
-        }
-        chosen.push(rec);
+    let records = crate::moderate::evidence(store)?;
+    let rec = records
+        .iter()
+        .find(|r| r["sha256"] == hash.hex().as_str())
+        .with_context(|| format!("No evidence is kept of {}", hash.hex()))?;
+    let rec = for_report(&records, rec);
+    Ok(format!(
+        "{}\n\n{}",
+        report_xml(&reporter, &rec)?,
+        file_xml(&reporter, &rec, "REPORT_ID", "FILE_ID", "MD5")?
+    ))
+}
+
+/// File the report of one blob held as evidence, and note what came of it
+/// on its record: NCMEC's id, or the failure, and when to try again.
+pub async fn file_one(
+    config: &Config,
+    client: &Client,
+    store: &'static Store,
+    files: &Files,
+    hash: &Hash,
+) -> Result<String> {
+    let reporter = Reporter::of(config)?;
+    let records = crate::moderate::evidence(store)?;
+    let rec = records
+        .iter()
+        .find(|r| r["sha256"] == hash.hex().as_str())
+        .with_context(|| format!("No evidence is kept of {}", hash.hex()))?;
+    if let Some(id) = rec["reported"]["id"].as_str() {
+        bail!("{} was reported already, as {id}", hash.hex());
     }
-    if all {
-        chosen.extend(records.iter().filter(|r| {
-            r["context_of"].as_array().is_none_or(Vec::is_empty) && r["reported"].is_null()
-        }));
+    if !crate::moderate::flagged(rec) {
+        bail!(
+            "{} is kept as another's context, not banned as CSAM itself",
+            hash.hex()
+        );
     }
-    // How many others of each uploader's are kept as context.
-    let context = |rec: &Value| -> u64 {
-        let hex = rec["sha256"].as_str().unwrap_or_default();
-        records
-            .iter()
-            .filter(|o| {
-                o["context_of"]
-                    .as_array()
-                    .is_some_and(|c| c.iter().any(|h| h == hex))
-            })
-            .count() as u64
+    let rec = for_report(&records, rec);
+    let filed = async {
+        client
+            .file(&reporter, &rec, held_bytes(store, files, hash)?)
+            .await
+    }
+    .await;
+    let at = crate::upload::now();
+    match filed {
+        Ok(id) => {
+            crate::moderate::reported(store, hash, &id, at)?;
+            Ok(id)
+        }
+        Err(e) => {
+            let error = format!("{e:#}");
+            crate::moderate::update(store, hash, |r, txn| {
+                let attempts = r["report_state"]["attempts"].as_u64().unwrap_or(0) + 1;
+                let wait = (60u64 << attempts.min(8)).min(6 * 3600);
+                r["report_state"] = serde_json::json!({
+                    "status": "failed",
+                    "queued_at": r["report_state"]["queued_at"].as_u64().unwrap_or(at),
+                    "attempts": attempts,
+                    "error": error,
+                    "failed_at": at,
+                    "next_try": at + wait,
+                });
+                store.log(txn, at, serde_json::json!({ "event": "report_failed", "blob": hash.hex(), "attempts": attempts, "error": error }))
+            })?;
+            Err(e)
+        }
+    }
+}
+
+/// How often the queue is looked at.
+const EVERY: Duration = Duration::from_secs(30);
+/// Failures in a row before someone is told.
+const ALERT_AFTER: u64 = 3;
+
+/// File what's queued, and what failed once its wait is up, until shutdown.
+/// Each failure waits longer before it's tried again; after a few, the
+/// alert command is told.
+pub async fn worker(app: &'static crate::app::App, shutdown: tokio_util::sync::CancellationToken) {
+    let client = match Client::open(&app.config) {
+        Ok(Some(c)) => c,
+        Ok(None) => return,
+        Err(e) => {
+            crate::error!("ncmec_unusable", "error": format!("{e:#}"));
+            return;
+        }
     };
+    if let Err(e) = Reporter::of(&app.config) {
+        crate::error!("ncmec_unusable", "error": format!("{e:#}"));
+        return;
+    }
+    let mut tick = tokio::time::interval(EVERY);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = app.report_now.notified() => {}
+            _ = shutdown.cancelled() => return,
+        }
+        file_due(app, &client).await;
+    }
+}
+
+/// File each report that's due: queued, or failed with its wait up. How
+/// many were filed.
+pub async fn file_due(app: &'static crate::app::App, client: &Client) -> usize {
+    let mut filed = 0;
+    let now = crate::upload::now();
+    let due: Vec<Hash> = match crate::moderate::evidence(app.store) {
+        Ok(all) => all
+            .iter()
+            .filter(|r| {
+                r["reported"].is_null() && crate::moderate::flagged(r) && r["deleted"].is_null()
+            })
+            .filter(|r| {
+                matches!(
+                    r["report_state"]["status"].as_str(),
+                    Some("queued" | "failed")
+                ) && r["report_state"]["next_try"].as_u64().unwrap_or(0) <= now
+            })
+            .filter_map(|r| r["sha256"].as_str().and_then(|h| Hash::parse(h.as_bytes())))
+            .collect(),
+        Err(e) => {
+            crate::error!("ncmec_queue_unreadable", "error": format!("{e:#}"));
+            return 0;
+        }
+    };
+    for hash in due {
+        match file_one(&app.config, client, app.store, app.files, &hash).await {
+            Ok(id) => {
+                filed += 1;
+                crate::info!("ncmec_filed", "blob": hash.hex(), "report": id);
+            }
+            Err(e) => {
+                crate::error!("ncmec_failed", "blob": hash.hex(), "error": format!("{e:#}"));
+                let attempts = app
+                    .store
+                    .read(|t| app.store.evidence_of(t, &hash))
+                    .ok()
+                    .and_then(|r| r.ok().flatten())
+                    .and_then(|r| r["report_state"]["attempts"].as_u64())
+                    .unwrap_or(0);
+                if attempts == ALERT_AFTER {
+                    let body = serde_json::json!({
+                        "event": "ncmec_report_failing",
+                        "blob": hash.hex(),
+                        "attempts": attempts,
+                        "error": format!("{e:#}"),
+                    });
+                    crate::alert::send(
+                        &app.config.scan.alert_command,
+                        serde_json::to_vec_pretty(&body).unwrap_or_default(),
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+    filed
+}
+
+/// `ditto-blossom report`: file a report of each blob named (or, with
+/// `all`, of each banned as CSAM and not yet reported, but those a peer
+/// found), or with `dry_run`, print what would be sent.
+pub fn run(config: &Config, hashes: &[Hash], all: bool, dry_run: bool) -> Result<()> {
+    let store: &'static Store = Box::leak(Box::new(Store::open(&config.data)?));
+    let files: &'static Files = Box::leak(Box::new(Files::open(&config.data, 1, false)?));
+    let records = crate::moderate::evidence(store)?;
+    let mut chosen: Vec<Hash> = hashes.to_vec();
+    if all {
+        chosen.extend(
+            records
+                .iter()
+                .filter(|r| {
+                    crate::moderate::flagged(r)
+                        && r["reported"].is_null()
+                        && r["deleted"].is_null()
+                        && r["found_by_peer"].is_null()
+                })
+                .filter_map(|r| r["sha256"].as_str().and_then(|h| Hash::parse(h.as_bytes()))),
+        );
+    }
     if dry_run {
-        for rec in &chosen {
-            let mut rec = (*rec).clone();
-            rec["context_files"] = context(&rec).into();
-            println!("{}", report_xml(&reporter, &rec)?);
-            println!("{}", file_xml(&reporter, &rec, "0", "FILE_ID", "MD5")?);
+        for h in &chosen {
+            println!("{}", preview(config, store, h)?);
         }
         return Ok(());
     }
-    let client = Client::open(config)?;
+    let client = Client::open(config)?.context("ncmec needs username and password")?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async {
         crate::info!("ncmec_login", "status": client.status().await?);
         let mut failed = 0;
-        for rec in &chosen {
-            let hex = rec["sha256"].as_str().unwrap_or_default();
-            let mut rec = (*rec).clone();
-            rec["context_files"] = context(&rec).into();
-            match client.file(&reporter, &rec, &dir).await {
-                Ok(id) => {
-                    let h = Hash::parse(hex.as_bytes()).context("A record's hash is corrupt")?;
-                    crate::moderate::reported(&dir, &h, &id, crate::upload::now())?;
-                    println!("{hex}\t{id}");
-                }
+        for h in &chosen {
+            match file_one(config, &client, store, files, h).await {
+                Ok(id) => println!("{}\t{id}", h.hex()),
                 Err(e) => {
                     failed += 1;
-                    eprintln!("{hex}\t{e:#}");
+                    eprintln!("{}\t{e:#}", h.hex());
                 }
             }
         }

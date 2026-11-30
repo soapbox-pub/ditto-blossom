@@ -16,7 +16,6 @@ struct Pair {
     /// How each finds the other.
     a_as_peer: Peer,
     b_as_peer: Peer,
-    evidence_b: tempfile::TempDir,
     _etc: tempfile::TempDir,
 }
 
@@ -29,11 +28,9 @@ async fn pair(b_extra: &str) -> Pair {
     };
     let (tokens_a, tokens_b) = (file("tokens-a", TOKEN_A), file("tokens-b", TOKEN_B));
     let (to_a, to_b) = (file("to-a", TOKEN_A), file("to-b", TOKEN_B));
-    let evidence_b = tempfile::tempdir().unwrap();
     let a = start(&format!("[moderation]\ntokens_file = {tokens_a:?}\n")).await;
     let b = start(&format!(
-        "{b_extra}\n[admin]\npreserve = {:?}\n[moderation]\ntokens_file = {tokens_b:?}\n",
-        evidence_b.path()
+        "{b_extra}\n[moderation]\ntokens_file = {tokens_b:?}\n"
     ))
     .await;
     Pair {
@@ -49,7 +46,6 @@ async fn pair(b_extra: &str) -> Pair {
         },
         a,
         b,
-        evidence_b,
         _etc: etc,
     }
 }
@@ -125,7 +121,7 @@ async fn bans_and_unbans_go_both_ways() {
         a.app.files,
         &[Banned::Blob(x), Banned::Pubkey(spammer)],
         "spam",
-        None,
+        false,
         &Default::default(),
     )
     .unwrap();
@@ -174,7 +170,7 @@ async fn csam_is_preserved_and_some_bans_are_not_followed() {
         a.app.files,
         &[Banned::Blob(csam)],
         "CSAM",
-        None,
+        false,
         &Default::default(),
     )
     .unwrap();
@@ -183,7 +179,7 @@ async fn csam_is_preserved_and_some_bans_are_not_followed() {
         a.app.files,
         &[Banned::Blob(scored)],
         "scan: scored 0.912",
-        None,
+        false,
         &Default::default(),
     )
     .unwrap();
@@ -192,7 +188,7 @@ async fn csam_is_preserved_and_some_bans_are_not_followed() {
         a.app.files,
         &[Banned::Pubkey(exempt)],
         "",
-        None,
+        false,
         &Default::default(),
     )
     .unwrap();
@@ -200,11 +196,24 @@ async fn csam_is_preserved_and_some_bans_are_not_followed() {
     peer.skip = vec!["scan:".into()];
     pull(b, &peer, TOKEN_A).await;
 
-    assert!(!stored(b, csam));
-    assert_eq!(
-        std::fs::read(p.evidence_b.path().join(csam.hex())).unwrap(),
-        b"evidence"
-    );
+    // Held as evidence, never served, noted as the peer's find (so it isn't
+    // reported from here).
+    let found = b.app.store.find(&csam, false).unwrap().unwrap();
+    assert!(found.record.has(crate::store::flag::HELD));
+    let r = client()
+        .get(format!("{}/{}", b.url, csam.hex()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let rec = b
+        .app
+        .store
+        .read(|t| b.app.store.evidence_of(t, &csam))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec["found_by_peer"], p.a_as_peer.url.as_str());
     assert!(stored(b, scored), "skipped");
     assert_eq!(banned(b, Banned::Pubkey(exempt)), None, "exempt here");
 }
@@ -229,7 +238,7 @@ async fn decisions_are_only_for_peers() {
             p.a.app.files,
             &[Banned::Blob(Hash::of(&[i]))],
             "",
-            None,
+            false,
             &Default::default(),
         )
         .unwrap();

@@ -739,13 +739,13 @@ const YEAR = 365 * 24 * 3600;
 async function loadEvidence() {
   const out = $("evidence-list");
   loading(out);
-  const { items } = await api("/api/evidence");
-  const unreported = items.filter((i) => !i.reported);
+  const { items, reporting } = await api("/api/evidence");
+  const unreported = items.filter((i) => !i.reported && !i.found_by_peer && !i.deleted);
   stats.unreported = unreported.length;
   stats.oldest_unreported = unreported.length ? Math.min(...unreported.map((i) => i.banned)) : null;
   showUnreported();
   if (!items.length) { out.replaceChildren(el("p", { class: "card empty" }, "Nothing has been banned as CSAM.")); return; }
-  out.replaceChildren(...items.map(evidenceCard));
+  out.replaceChildren(...items.map((e) => evidenceCard(e, reporting)));
 }
 
 // How a match was found, a line: "Arachnid Shield: csam, near match, on
@@ -756,7 +756,18 @@ function detectionLine(d) {
   return `${d.by || "Scan"}: ${what}${how ? `, ${how}` : ""}, ${when(d.at)}`;
 }
 
-function evidenceCard(e) {
+// Where a blob's report stands, as a badge.
+function reportBadge(e) {
+  if (e.deleted) return badge(`deleted ${when(e.deleted).slice(0, 10)}, a year after its report`, "");
+  if (e.reported) return badge("reported", "good");
+  if (e.found_by_peer) return badge(`banned by ${e.found_by_peer}, theirs to report`, "");
+  const st = e.report_state || {};
+  if (st.status === "queued") return badge("report queued, filing shortly", "");
+  if (st.status === "failed") return badge(`report failed ${plural(st.attempts || 1, "time")}, trying again`, "bad");
+  return badge(`not reported, banned ${ago(e.banned)}`, "bad");
+}
+
+function evidenceCard(e, reporting) {
   const reports = Array.isArray(e.reports) ? e.reports : [];
   const detections = Array.isArray(e.detections) ? e.detections : [];
   const details = [
@@ -789,10 +800,32 @@ function evidenceCard(e) {
     say("Saved. The copy is deleted in a year.");
     await loadEvidence();
   };
+  const st = e.report_state || {};
+  const xml = el("pre", { class: "details", hidden: true });
+  const preview = async () => {
+    if (!xml.hidden) { xml.hidden = true; return; }
+    const { xml: text } = await api(`/api/evidence/preview/${e.sha256}`);
+    xml.textContent = text;
+    xml.hidden = false;
+  };
+  const fileIt = async () => {
+    await api("/api/evidence/report", { sha256: e.sha256 });
+    say("Queued. It's filed with NCMEC in a moment.");
+    await loadEvidence();
+    setTimeout(() => loadEvidence().catch(() => {}), 5000);
+  };
+  const setHold = async (on) => {
+    await api("/api/evidence/hold", { sha256: e.sha256, hold: on });
+    say(on ? "Held: it won't be deleted until the hold is lifted." : "Hold lifted.");
+    await loadEvidence();
+  };
+  const mine = !e.reported && !e.found_by_peer && !e.deleted;
   return el("div", { class: "card stack" },
     el("div", { class: "row" },
       el("h3", { class: "grow mono" }, short(e.sha256)),
-      e.reported ? badge("reported", "good") : badge(`not reported, banned ${ago(e.banned)}`, "bad")),
+      e.legal_hold && badge("legal hold", ""),
+      reportBadge(e)),
+    st.status === "failed" && st.error && el("p", { class: "small bad" }, `Last error: ${st.error}`),
     el("dl", { class: "facts" },
       el("dt", {}, "Banned"), el("dd", {}, when(e.banned)),
       el("dt", {}, "File"), el("dd", {}, `${e.type || "unknown type"}, ${bytes(e.size)}, first uploaded ${when(e.uploaded)}`),
@@ -805,13 +838,21 @@ function evidenceCard(e) {
         el("dd", {}, el("ul", {}, detections.map((d) => el("li", {}, detectionLine(d))))),
       ],
       el("dt", {}, "Also kept"), el("dd", {}, e.context ? `${plural(e.context, "other file")} from the uploader` : "nothing else"),
-      el("dt", {}, "On the server"), el("dd", { class: "mono" }, e.path),
+      el("dt", {}, "On the server"), el("dd", { class: "mono" }, e.path || (e.deleted ? "deleted" : "not kept")),
       e.reported && [
         el("dt", {}, "NCMEC report"), el("dd", {}, `${e.reported.id}, made ${when(e.reported.at).slice(0, 10)}`),
-        el("dt", {}, "Deleted on"), el("dd", {}, when(e.reported.at + YEAR).slice(0, 10)),
+        el("dt", {}, e.deleted ? "Deleted" : "To be deleted"),
+        el("dd", {}, e.deleted ? when(e.deleted).slice(0, 10)
+          : e.legal_hold ? "not while it's on legal hold" : when(e.reported.at + YEAR).slice(0, 10)),
       ],
     ),
-    !e.reported && [
+    !e.deleted && el("div", { class: "row" },
+      mine && reporting && st.status !== "queued" &&
+        button(st.status === "failed" ? "Try reporting again" : "Report to NCMEC", () => fileIt().catch(fail), "btn primary"),
+      mine && button("Preview report", () => preview().catch(fail), "btn"),
+      button(e.legal_hold ? "Lift legal hold" : "Legal hold", () => setHold(!e.legal_hold).catch(fail), "btn ghost")),
+    xml,
+    mine && !reporting && [
       el("div", { class: "row" },
         button("Copy details", () => copy(), "btn primary"),
         el("a", { class: "btn ghost", href: "#help" }, "How to report")),

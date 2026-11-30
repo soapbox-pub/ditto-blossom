@@ -27,6 +27,11 @@
 //!   peer's decisions this server has read.
 //! - `bodies`: seq -> the bytes of a blob up to [`INLINE_MAX`].
 //! - `brotli`: seq -> a brotli copy up to [`INLINE_MAX`].
+//! - `evidence`: sha256 -> a blob kept as evidence, or as another's context:
+//!   its record (JSON), with who uploaded it, what found it, its report to
+//!   NCMEC and when it's to be deleted (see `moderate`).
+//! - `history`: n (u64 BE) -> what was done (JSON), in order: bans held as
+//!   evidence, matches, reports, holds and deletions.
 //! - `access` (stats): seq -> the day (u16 LE, since the epoch) it was last read.
 //!
 //! Reads go through a reset-and-renewed read transaction kept per thread
@@ -62,6 +67,10 @@ pub mod flag {
     /// Hidden because its uploader was banned: not served or listed, but
     /// kept, file and owners, so lifting the ban brings it back.
     pub const SUSPENDED: u8 = 16;
+    /// Kept as evidence of child sexual abuse material (see `moderate`):
+    /// never served or listed, and not deleted, by its uploader, `remove`
+    /// or a ban, until its record's year is up.
+    pub const HELD: u8 = 32;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +123,11 @@ impl Record {
 
     pub fn has(&self, f: u8) -> bool {
         self.flags & f != 0
+    }
+
+    /// Not to be served, listed or shown: held as evidence, or suspended.
+    pub fn hidden(&self) -> bool {
+        self.has(flag::HELD) || self.has(flag::SUSPENDED)
     }
 }
 
@@ -324,6 +338,8 @@ pub struct Store {
     banned_pubkeys: Db,
     /// Blobs kept while Shield couldn't be asked about them: hash → when.
     unscanned: Db,
+    evidence: Db,
+    history: Db,
     unbans: Db,
     decisions: Db,
     info: Db,
@@ -347,7 +363,7 @@ impl Store {
             &dir.join("meta"),
             lmdb::Sync::Durable,
             MAP_SIZE,
-            16,
+            24,
             MAX_READERS,
         )
         .with_context(|| {
@@ -369,6 +385,8 @@ impl Store {
         let banned_blobs = env.create_db("banned_blobs", DbFlags::PLAIN)?;
         let banned_pubkeys = env.create_db("banned_pubkeys", DbFlags::PLAIN)?;
         let unscanned = env.create_db("unscanned", DbFlags::PLAIN)?;
+        let evidence = env.create_db("evidence", DbFlags::PLAIN)?;
+        let history = env.create_db("history", DbFlags::INTEGER_KEY)?;
         let unbans = env.create_db("unbans", DbFlags::PLAIN)?;
         let decisions = env.create_db("decisions", DbFlags::PLAIN)?;
         {
@@ -409,6 +427,8 @@ impl Store {
             banned_blobs,
             banned_pubkeys,
             unscanned,
+            evidence,
+            history,
             unbans,
             decisions,
             info,
@@ -854,6 +874,91 @@ impl Store {
     pub fn peer_cursor(&'static self, url: &str) -> Result<Option<Vec<u8>>> {
         let key = format!("peer:{url}");
         self.read(|txn| Ok(txn.get(self.info, key.as_bytes())?.map(<[u8]>::to_vec)))?
+    }
+
+    /// The evidence record of a blob, if one is kept.
+    pub fn evidence_of(&self, txn: &Txn<'_>, hash: &Hash) -> Result<Option<serde_json::Value>> {
+        match txn.get(self.evidence, &hash.0)? {
+            None => Ok(None),
+            Some(v) => Ok(Some(
+                serde_json::from_slice(v).context("An evidence record is corrupt")?,
+            )),
+        }
+    }
+
+    pub fn put_evidence(
+        &self,
+        txn: &mut RwTxn<'_>,
+        hash: &Hash,
+        rec: &serde_json::Value,
+    ) -> Result<()> {
+        txn.put(self.evidence, &hash.0, &serde_json::to_vec(rec)?)?;
+        Ok(())
+    }
+
+    /// Every evidence record.
+    pub fn all_evidence(&'static self) -> Result<Vec<serde_json::Value>> {
+        self.read(|txn| self.evidence_in(txn))?
+    }
+
+    pub fn evidence_in(&self, txn: &Txn<'_>) -> Result<Vec<serde_json::Value>> {
+        let mut cur = txn.cursor(self.evidence)?;
+        let mut out = Vec::new();
+        let mut e = cur.first()?;
+        while let Some((_, v)) = e {
+            out.push(serde_json::from_slice(v).context("An evidence record is corrupt")?);
+            e = cur.next()?;
+        }
+        Ok(out)
+    }
+
+    /// Add to the history: `event` gains when (`at`, unix seconds).
+    pub fn log(&self, txn: &mut RwTxn<'_>, at: u64, mut event: serde_json::Value) -> Result<()> {
+        let n = {
+            let mut cur = txn.cursor(self.history)?;
+            match cur.last()? {
+                Some((k, _)) => {
+                    u64::from_ne_bytes(k.try_into().context("A history key is corrupt")?) + 1
+                }
+                None => 1,
+            }
+        };
+        if let Some(o) = event.as_object_mut() {
+            o.insert("at".into(), at.into());
+        }
+        txn.put(self.history, &n.to_ne_bytes(), &serde_json::to_vec(&event)?)?;
+        Ok(())
+    }
+
+    /// The history, newest first: at most `limit` before entry `before`.
+    pub fn history(
+        &'static self,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<serde_json::Value>> {
+        self.read(|txn| -> Result<Vec<serde_json::Value>> {
+            let mut cur = txn.cursor(self.history)?;
+            let mut e = match before {
+                Some(b) => match cur.set_range(&b.to_ne_bytes())? {
+                    Some(_) => cur.prev()?,
+                    None => cur.last()?,
+                },
+                None => cur.last()?,
+            };
+            let mut out = Vec::new();
+            while let Some((k, v)) = e {
+                if out.len() >= limit {
+                    break;
+                }
+                let mut ev: serde_json::Value =
+                    serde_json::from_slice(v).context("A history entry is corrupt")?;
+                ev["n"] =
+                    u64::from_ne_bytes(k.try_into().context("A history key is corrupt")?).into();
+                out.push(ev);
+                e = cur.prev()?;
+            }
+            Ok(out)
+        })?
     }
 
     pub fn set_peer_cursor(&self, txn: &mut RwTxn<'_>, url: &str, cursor: &[u8]) -> Result<()> {

@@ -172,12 +172,7 @@ async fn only_admins_sign_in_and_only_once_per_event() {
 #[tokio::test]
 async fn looks_up_and_bans_blobs_and_uploaders() {
     let (admin, uploader, reporter) = (keypair(), keypair(), keypair());
-    let evidence = tempfile::tempdir().unwrap();
-    let (s, url) = with_dashboard(
-        &admin,
-        &format!("preserve = {:?}\n", evidence.path().to_str().unwrap()),
-    )
-    .await;
+    let (s, url) = with_dashboard(&admin, "").await;
     let c = client();
     let cookie = sign_in(&url, &admin).await.unwrap();
     let get = |path: &str| {
@@ -284,15 +279,39 @@ async fn looks_up_and_bans_blobs_and_uploaders() {
         4,
         "two addresses a blob"
     );
-    let dir = evidence.path();
-    assert_eq!(std::fs::read(dir.join(&ha)).unwrap(), a);
-    assert!(!dir.join(&hb).exists(), "suspended, so kept where it was");
-    let context: Value =
-        serde_json::from_slice(&std::fs::read(dir.join(format!("{hb}.json"))).unwrap()).unwrap();
+    // Held where it is, and its record kept in the database; the other
+    // suspended, and recorded as its context.
+    let flags = |hex: &str| {
+        s.app
+            .store
+            .find(&Hash::parse(hex.as_bytes()).unwrap(), false)
+            .unwrap()
+            .unwrap()
+            .record
+    };
+    assert!(flags(&ha).has(crate::store::flag::HELD));
+    assert!(flags(&hb).has(crate::store::flag::SUSPENDED));
+    let context = s
+        .app
+        .store
+        .read(|t| {
+            s.app
+                .store
+                .evidence_of(t, &Hash::parse(hb.as_bytes()).unwrap())
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(context["context_of"], json!([ha]));
     assert_eq!(context["suspended"], true);
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(dir.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    // And never shown, even to admins.
+    let r = c
+        .get(format!("{url}/api/thumb/{ha}"))
+        .header(COOKIE, &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
     for h in [&ha, &hb] {
         let gone = c.get(format!("{}/{h}", s.url)).send().await.unwrap();
         assert_eq!(gone.status(), StatusCode::NOT_FOUND);
@@ -338,17 +357,16 @@ async fn looks_up_and_bans_blobs_and_uploaders() {
     let item = &get("/api/evidence").await["items"][0];
     assert_eq!(item["reported"]["id"], "123456");
 
-    // A record that won't read is passed over, not the end of the dashboard.
-    std::fs::write(dir.join("torn.json"), b"{\"sha256\": \"ab").unwrap();
     assert_eq!(get("/api/stats").await["evidence"], 1);
-    assert_eq!(
-        get("/api/evidence").await["items"]
+    // What was done is in the history.
+    let history = get("/api/history").await;
+    assert!(
+        history["items"]
             .as_array()
             .unwrap()
-            .len(),
-        1
+            .iter()
+            .any(|e| e["event"] == "reported")
     );
-    std::fs::remove_file(dir.join("torn.json")).unwrap();
 
     // A blob that isn't stored has nothing to keep, but its hash is banned,
     // so it can't be uploaded.
@@ -356,7 +374,7 @@ async fn looks_up_and_bans_blobs_and_uploaders() {
     let r = post("/api/csam", json!({ "sha256": never })).await;
     assert_eq!(
         r.json::<Value>().await.unwrap(),
-        json!({ "kept": 0, "uploaders": 0, "urls": [] })
+        json!({ "kept": 0, "uploaders": 0, "urls": [], "report_queued": false })
     );
     assert_eq!(
         get(&format!("/api/blob/{never}")).await["ban"]["reason"],
@@ -379,7 +397,7 @@ async fn looks_up_and_bans_blobs_and_uploaders() {
 }
 
 #[tokio::test]
-async fn keeps_evidence_in_data_unless_told_elsewhere() {
+async fn holds_evidence_in_place() {
     let admin = keypair();
     let (s, url) = with_dashboard(&admin, "").await;
     let c = client();
@@ -393,9 +411,13 @@ async fn keeps_evidence_in_data_unless_told_elsewhere() {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    let dir = s.app.config.evidence();
-    assert!(dir.ends_with("evidence"));
-    assert_eq!(std::fs::read(dir.join(&h)).unwrap(), b"a blob");
+    let found = s
+        .app
+        .store
+        .find(&Hash::parse(h.as_bytes()).unwrap(), false)
+        .unwrap()
+        .unwrap();
+    assert!(found.record.has(crate::store::flag::HELD), "held in place");
     // Plain bans keep nothing, and can't be asked to.
     let h2 = super::put(s.app, b"another", None).hex();
     let ban = |body: Value| {
@@ -424,7 +446,14 @@ async fn keeps_evidence_in_data_unless_told_elsewhere() {
         banned["urls"],
         json!([format!("{}/{h2}.bin", s.url), format!("{}/{h2}", s.url)])
     );
-    assert!(!dir.join(&h2).exists());
+    assert!(
+        s.app
+            .store
+            .find(&Hash::parse(h2.as_bytes()).unwrap(), false)
+            .unwrap()
+            .is_none(),
+        "a plain ban removes, and keeps nothing"
+    );
 }
 
 /// A noisy PNG of one colour, as an upload of a picture would be.

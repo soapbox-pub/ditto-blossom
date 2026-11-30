@@ -97,7 +97,7 @@ Run `import`, `remove` and `ban` as the server's user
 
 ```sh
 ditto-blossom ban -c /etc/ditto-blossom.toml \
-  [--reason TEXT] [--preserve DIR] [--pubkey HEX]... [SHA256]...
+  [--reason TEXT] [--hold] [--pubkey HEX]... [SHA256]...
 ```
 
 A banned blob is deleted and can't be stored again by anyone. A banned
@@ -106,10 +106,9 @@ pubkey can't upload or mirror, and the blobs only it owns are
 uploader can't delete them, but they're kept, file and owners, and lifting
 the ban brings them back. Blobs others also own are left alone.
 
-`--preserve DIR` copies each blob it deletes there first, with
-`<sha256>.json` (size, type, first upload, owners, reports, reason), and
-writes the record alone for each blob it suspends. Owner-only; if a copy
-fails, nothing is done.
+`--hold` keeps the blobs it names where they are as evidence of child
+sexual abuse material instead of deleting them (see [Evidence](#evidence)),
+and records the uploaders' suspended blobs as their context.
 
 `unban` lifts bans, and a pubkey's suspended blobs come back (unless
 another of their owners is banned); `bans` lists them.
@@ -128,8 +127,8 @@ ditto-blossom restore -c /etc/ditto-blossom.toml \
   [--owner HEX]... [--except SHA256]... [--verify] DIR
 ```
 
-puts back blobs a ban deleted by mistake, from the copies `--preserve` (or
-a scan match's `blobs/`) kept in DIR: each is unbanned, linked back into
+puts back blobs a ban deleted by mistake, from copies kept in DIR (as
+bans did before blobs were held in place): each is unbanned, linked back into
 place and given back to the owners its `<sha256>.json` names, or
 `--owner`, and its copy removed. `--except` leaves the blobs it names, the
 ones really banned, where they are.
@@ -204,11 +203,38 @@ embeddings so it can be trained on after it's deleted.
 ### Child sexual abuse material
 
 **Child abuse…** bans the blob and its uploaders (but protected keys),
-suspending all else they uploaded, and keeps a copy of it, and a record of
-the rest as its context, in `preserve` (`data/evidence` by default) for
-your report to NCMEC. Copies
-are deleted a year after its report number is entered. The dashboard's Help
-covers the rest.
+holding it as evidence and suspending all else they uploaded, recorded as
+its context (see [Evidence](#evidence)). The Evidence tab lists each blob
+held, with its report to NCMEC: **Report to NCMEC** files it (see
+[Reporting to NCMEC](#reporting-to-ncmec)), **Preview report** shows what
+would be sent, and **Legal hold** keeps it past its year. Without a
+CyberTipline login, **Copy details** gives what NCMEC's web form asks, and
+the report's number can be entered by hand. The dashboard's Help covers the
+rest.
+
+### Evidence
+
+Child sexual abuse material isn't deleted when it's banned, nor copied
+anywhere: it's **held** where it is in the store. A held blob is never
+served, listed or shown (not even as a dashboard thumbnail), and can't be
+deleted by its uploader, `remove`, or another ban. Its record is kept in
+the database: size, type, when it was uploaded, its uploaders, user
+reports, why it was banned, what found it (`detections`) and its report to
+NCMEC. A year after the report is made (18 U.S.C. § 2258A(h)), the blob is
+deleted, unless it's on a legal hold; its record and its ban stay. What was
+done (bans, matches, reports, holds, deletions) is kept in the database's
+history (`GET /api/history` on the dashboard).
+
+Unbanning the blob itself releases it: a person's decision that it isn't
+what it was banned as. Unbanning its uploader doesn't.
+
+```sh
+ditto-blossom migrate-evidence -c /etc/ditto-blossom.toml [DIR]
+```
+
+brings an evidence folder from before (`admin.preserve`, `data/evidence`,
+`scan.evidence`, or DIR: `<sha256>` copies and `<sha256>.json` records) into
+the store, held, and the database, moving the copies into place.
 
 ## Refusing explicit media
 
@@ -279,7 +305,7 @@ server won't start (nor `scan` of files, or `train`), unless
 
 ## Scanning
 
-With `[scan]` enabled and `credentials_file` set, each new image is
+With `[scan]` enabled and Shield's `username` and `password` set, each new image is
 checked against known CSAM with
 [Arachnid Shield](https://shield.projectarachnid.com/docs/), the Canadian
 Centre for Child Protection's free API. The server hashes the image with
@@ -288,18 +314,16 @@ sends only the hash, so resized and recompressed copies of known images
 match too, and no image leaves the server. JPEG, PNG, WebP, GIF (its first
 frame) and BMP are hashed; video and other formats aren't yet.
 
-A match isn't stored. It's dealt with as the dashboard's **Child abuse…**
-deals with CSAM: preserved in the evidence folder (`admin.preserve`,
-`data/evidence` by default), and banned with its uploaders (protected keys
-lose the blob but keep their key and the rest), whose other blobs are
-suspended and recorded as its context. Its record there also lists its
-`detections`: when, how it came (`upload`, `mirror`, `retry` or `scan`),
-who sent it and from what address, its PDQ and what Shield said. The
-dashboard's Evidence lists it until its CyberTipline report number is
-entered, and deletes its copy a year after; `alert_command` is run with the
-match (JSON) on stdin, to tell someone. The server answers 403. A US
-provider must report what it finds to [NCMEC](https://report.cybertip.org/)
-and preserve it for a year.
+A match is dealt with as the dashboard's **Child abuse…** deals with
+CSAM: held as evidence (one refused on upload is stored, held), and banned
+with its uploaders (protected keys lose the blob but keep their key and
+the rest), whose other blobs are suspended and recorded as its context.
+Its record gains a detection: when, how it came (`upload`, `mirror`,
+`retry` or `scan`), who sent it and from what address, its PDQ and what
+Shield said. With `ncmec.auto`, its report to NCMEC is queued.
+`alert_command` is run with the match (JSON) on stdin, to tell someone.
+The server answers 403. A US provider must report what it finds to
+[NCMEC](https://report.cybertip.org/) and preserve it for a year.
 
 If Shield can't be asked, the image is kept and queued, and asked about
 again every `retry_every` seconds, so an outage doesn't stop uploads. A
@@ -314,6 +338,47 @@ request, beside the running server. It logs `scan_progress` with the seq
 it's reached; if it stops, `--from SEQ` carries on; `--limit N` stops after
 N blobs, to time a slice first. `--dry-run` lists matches and touches nothing.
 `ditto-blossom pdq FILE...` prints the hashes it would send.
+
+## Reporting to NCMEC
+
+```toml
+[ncmec]
+username = "..."   # the CyberTipline login NCMEC gives a registered provider
+password = "..."
+auto = true             # report what this server finds without being asked
+report_harmful = true   # Shield's "harmful-abusive-material" too
+first_name = "..."      # who reports, as NCMEC shows it
+last_name = "..."
+email = "abuse@example.com"
+phone = "..."
+platform = "blossom.example.com"
+company_template = "Who you are, how to serve legal process, how long evidence is kept."
+# url = "https://exttest.cybertip.org/ispws"   # NCMEC's test environment
+```
+
+Reports go by NCMEC's [API](https://report.cybertip.org/ispws/documentation/).
+Each says where the blob was served, who uploaded it from what address,
+that the account is banned, what found it (Shield's verdict, the PDQ) and
+that no one here viewed it, with the blob and its SHA-256 and MD5. NCMEC's
+report number is noted on its record, which starts its year.
+
+The server files what's queued every 30 seconds: with `auto`, each blob
+banned as CSAM here (a Shield match, or **Child abuse…**), but not what a
+peer found, which is theirs to report; and whatever an admin asks for on
+the dashboard. A report that fails is withdrawn and tried again, waiting
+longer each time (up to six hours); after three failures `alert_command`
+is told.
+
+```sh
+ditto-blossom report -c /etc/ditto-blossom.toml [--all] [--dry-run] [SHA256]...
+```
+
+files them by hand: those named, or with `--all`, each not yet reported.
+`--dry-run` prints what would be sent.
+
+Logins, Shield's and NCMEC's, can be given as `username` and `password` in
+the config (keep it readable by the server alone), or as `credentials_file`,
+a file holding `username:password`.
 
 ## Developing
 

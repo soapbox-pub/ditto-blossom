@@ -59,10 +59,11 @@ enabled = false
 # (https://projectarachnid.ca/en/#shield, free for service providers). Only
 # PDQ hashes, computed here, are sent to it. See the README's "Scanning".
 shield_url = "https://shield.projectarachnid.com"
-# username:password from the Shield account page; readable by the server
-# alone. Unset: no Shield.
-# credentials_file = "/etc/ditto-blossom/shield"
-# Matches are kept in admin.preserve, with the dashboard's CSAM evidence.
+# The login from the Shield account page (keep this file readable by the
+# server alone), or credentials_file, a file of username:password. Unset:
+# no Shield. Matches are held as evidence; see the README's "Evidence".
+# username = ""
+# password = ""
 # Run on each match with its record (JSON) on stdin, to tell someone.
 # alert_command = ["/usr/local/bin/alert-csam"]
 # Seconds between tries at blobs kept while Shield couldn't be asked.
@@ -88,7 +89,6 @@ hold = true              # with background: don't serve a blob until it's scanne
 # listen = "127.0.0.1:3001"
 # url = "https://admin.example.com"   # where admins open it; http:// and listen if unset
 # pubkeys = []           # hex pubkeys that may sign in
-# preserve = "/var/lib/ditto-blossom/evidence"   # where Ban as CSAM keeps evidence (this, by default)
 # cdn = "Cloudflare"     # the cache in front of public_url, if any: what to purge from it
 # labels = "/var/lib/ditto-blossom/labels.json"     # train --labels, added to
 # embeddings = "/var/lib/ditto-blossom/embeddings.jsonl"  # train --cache, added to
@@ -101,3 +101,17 @@ pull_every = 60
 # url = "https://blossom.example.org"
 # token_file = "/etc/ditto-blossom-peer-example"   # the token it gave this server
 # skip = ["scan:"]   # don't follow bans whose reasons start with these
+
+# Reporting CSAM to NCMEC's CyberTipline by its API. See the README's
+# "Reporting to NCMEC".
+[ncmec]
+# username = ""          # the CyberTipline login NCMEC gives a registered provider
+# password = ""
+auto = false             # report what this server finds without being asked
+report_harmful = true    # Shield's "harmful-abusive-material" matches too
+# first_name = ""
+# last_name = ""
+# email = "abuse@example.com"
+# phone = ""
+# platform = "blossom.example.com"
+# company_template = "Who you are, how to serve legal process, how long evidence is kept."

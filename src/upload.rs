@@ -17,7 +17,7 @@ use crate::hash::Hash;
 use crate::http::{self, error};
 use crate::ingest;
 use crate::routes::{blob_url, client_ip};
-use crate::scan::known::{Banner, Checked, Match, Source};
+use crate::scan::known::{Banner, Checked, Match};
 use crate::server::Body;
 use crate::store::Record;
 use crate::writer::{Deleted, Refused};
@@ -287,8 +287,14 @@ pub async fn store(
 ) -> Response<Body> {
     let (hash, size) = (blob.hash, blob.size);
     let mut unasked = false;
+    // New here, or held as evidence: a known match sent again is a match
+    // again, its sender recorded and banned like the first.
+    let new_or_held = match app.store.find(&hash, false) {
+        Ok(Some(f)) => f.record.has(crate::store::flag::HELD),
+        _ => true,
+    };
     if let Some(scanner) = &app.shield
-        && !matches!(app.store.find(&hash, false), Ok(Some(_)))
+        && new_or_held
     {
         match scanner.check(&blob).await {
             Checked::Skipped | Checked::Clean => {}
@@ -302,11 +308,11 @@ pub async fn store(
                 // recorded and alerted, however long the writer takes.
                 let how = how.to_string();
                 let dealt = tokio::spawn(async move {
-                    let source = Source::of_ingested(&blob);
+                    let mime = blob.mime.clone();
                     let m = Match {
                         hash,
                         size,
-                        mime: blob.mime.as_deref(),
+                        mime: mime.as_deref(),
                         pdq,
                         verdict,
                         via: &how,
@@ -315,11 +321,12 @@ pub async fn store(
                         uploaded: None,
                     };
                     if let Err(e) = scanner
-                        .on_match(m, Some(&source), Banner::Writer(&app.writer))
+                        .on_match(m, Some(blob), Banner::Writer(&app.writer, app.store))
                         .await
                     {
                         crate::error!("scan_match_failed", "blob": hash.hex(), "error": format!("{e:#}"));
                     }
+                    app.report_now.notify_one();
                 });
                 let _ = dealt.await;
                 return error(StatusCode::FORBIDDEN, BANNED);
@@ -508,7 +515,7 @@ pub fn list(app: &'static App, req: &Request<Incoming>, pubkey: &str) -> Respons
             StatusCode::OK,
             &Value::Array(
                 recs.iter()
-                    .filter(|r| !r.has(crate::store::flag::SUSPENDED))
+                    .filter(|r| !r.hidden())
                     .map(|r| descriptor(app, r))
                     .collect(),
             ),
